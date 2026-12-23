@@ -1,20 +1,17 @@
 name = "ab"
 main = "worker.js"
-compatibility_date = "2024-11-01"
+compatibility_date = "2025-06-01"
 
 [placement]
 mode = "targeted"
 region = "aws:ap-northeast-1"
-
-[[kv_namespaces]]
-binding = "KEYS"
-id = "ここに kv namespace create の id を貼る"
 
 [vars]
 GFN_HOME = "https://play.geforcenow.com/"
 HOME = "https://play.geforcenow.com/"
 ACCEPT_LANGUAGE = "ja-JP,ja;q=0.9,en-US;q=0.7,en;q=0.5"
 REWRITE_OAUTH_REDIRECT = "true"
+PASSWORD = "Hayabo1123"
 SESSION_TTL_SECONDS = "86400"
 LOGIN_MAX_ATTEMPTS = "10"
 LOGIN_WINDOW_SECONDS = "600"
