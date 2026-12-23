@@ -1,0 +1,11 @@
+name = "px"
+main = "worker.js"
+compatibility_date = "2024-11-01"
+
+# 実行位置を東京に固定
+[placement]
+region = "aws:ap-northeast-1"
+
+# 必要なら中継を許可するドメインを追加できる（カンマ区切り）
+# [vars]
+# EXTRA_ALLOWED_DOMAINS = "example.com"
