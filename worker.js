@@ -7,7 +7,7 @@
 // 見つけて Pro 相当に書き換える。当たったパスは /__spoof にリングバッファで残る。
 //
 // Ad farm: ADBLOCK="farm" は計測だけ落とし広告本体は通す。広告枠は画面内に置いたまま
-// opacity:0 で不可視化する（インプレッション維持）。
+// opacity:0 で不可視化し、スロットごとフローから外して穴を残さない（インプレッション維持）。
 // PLAY_MODE="skip" は Play 画面の広告を即シーク、"block" は遮断。
 //
 // Google OAuth: redirect_uri は登録値と照合されるので書き換えない。
@@ -732,7 +732,7 @@ function spoofJsonText(text, label) {
 const INJECT_RULES = [
   {
     path: /\/(generate|generation|inpaint|outpaint|upscale|imagine|video|render|task)s?\b/i,
-    json: { quality: 'hd', resolution: '1080p', fps: 60 },
+    json: { quality: 'hd', resolution: '1080p', fps: 60, framerate: 60, hd: true, plan: 'pro' },
   },
 ];
 
@@ -1346,26 +1346,123 @@ const CLIENT_SHIM_SCRIPT = `(function () {
     (document.head || document.documentElement).appendChild(s);
   }
 
-  // ---- 広告の不可視化（画面内に残してインプレッションを維持） ----
-  var AD_SEL = 'ins.adsbygoogle,[id*="adslot"],[id*="ad-slot"],[id*="google_ads"],' +
-    '[id*="div-gpt-ad"],[class*="adslot"],[class*="ad-slot"],[class*="ad-banner"],' +
-    '[class*="ad-container"],[data-ad-client],[data-ad-slot],' +
-    'iframe[src*="doubleclick.net"],iframe[src*="googlesyndication.com"],' +
-    'iframe[src*="amazon-adsystem.com"]';
+  // ---- 広告の不可視化（画面内に残してインプレッション維持・フローからは外す） ----
+  var AD_TEXT_RE = /^(広告|アド|Sponsored|PR|Ad|AD|プロモーション|Promoted)$/i;
+  var AD_ATTR_SEL =
+    '[data-ad-client],[data-ad-slot],[data-ad-unit],[data-testid*="ad" i],' +
+    '[id*="ad-"],[id*="adslot"],[id*="google_ads"],[class*="adslot"],[class*="ad-slot"],' +
+    '[class*="ad-banner"],[class*="ad-container"],[class*="advert" i],[class*="adsbygoogle"],' +
+    '[aria-label*="広告"],[aria-label*="advert" i],ins.adsbygoogle,' +
+    'iframe[src*="doubleclick"],[src*="googlesyndication"],[src*="amazon-adsystem"]';
+
   var PLAY_AD_SEL = '#ima-ad-container,.ima-ad-container,[class*="videoAdUi"],' +
     '[id*="ad-overlay"],[class*="ad-overlay"],[class*="adOverlay"],' +
     '[class*="preroll"],[class*="Preroll"],[class*="adCountdown"],[class*="ad-countdown"]';
 
+  var scanQueued = false;
+  function queueScan(root) {
+    if (scanQueued) return;
+    scanQueued = true;
+    setTimeout(function () { scanQueued = false; scanAds(root || document.body); }, 400);
+  }
+
+  function slotOf(el) {
+    var cur = el;
+    for (var i = 0; i < 4; i++) {
+      var p = cur.parentElement;
+      if (!p || p === document.body) break;
+      var others = 0;
+      for (var j = 0; j < p.children.length; j++) if (p.children[j] !== cur) others++;
+      if (others > 0) break;
+      if (p.getBoundingClientRect().height > 420) break;
+      cur = p;
+    }
+    return cur;
+  }
+
+  function parkNode(n) {
+    if (!n) return;
+    n.style.setProperty('position', 'fixed', 'important');
+    n.style.setProperty('left', '0', 'important');
+    n.style.setProperty('bottom', '0', 'important');
+    n.style.setProperty('opacity', '0', 'important');
+    n.style.setProperty('pointer-events', 'none', 'important');
+    n.style.setProperty('margin', '0', 'important');
+    n.style.setProperty('padding', '0', 'important');
+    n.style.setProperty('transform', 'none', 'important');
+    n.style.setProperty('z-index', '2147483000', 'important');
+    n.style.setProperty('max-width', '100vw', 'important');
+    n.style.setProperty('min-width', '300px', 'important');
+    n.style.setProperty('min-height', '50px', 'important');
+  }
+
+  function parkAd(el) {
+    if (!el || el.nodeType !== 1 || el.getAttribute('data-tpx-ad') === '1') return;
+    el.setAttribute('data-tpx-ad', '1');
+    var slot = slotOf(el);
+    parkNode(el);
+    if (slot && slot !== el) parkNode(slot);
+    collapseEmpty(slot);
+  }
+
+  function collapseEmpty(slot) {
+    var p = slot && slot.parentElement;
+    var hops = 0;
+    while (p && p !== document.body && hops < 3) {
+      var onlyAds = true;
+      for (var i = 0; i < p.children.length; i++) {
+        var c = p.children[i];
+        if (c.getAttribute('data-tpx-ad') !== '1' && !c.querySelector('[data-tpx-ad="1"]')) {
+          onlyAds = false;
+          break;
+        }
+      }
+      if (!onlyAds) break;
+      var t = (p.textContent || '').trim();
+      if (t && !AD_TEXT_RE.test(t)) break;
+      p.setAttribute('data-tpx-ad', '1');
+      p.style.setProperty('position', 'fixed', 'important');
+      p.style.setProperty('left', '0', 'important');
+      p.style.setProperty('bottom', '0', 'important');
+      p.style.setProperty('opacity', '0', 'important');
+      p.style.setProperty('pointer-events', 'none', 'important');
+      p.style.setProperty('margin', '0', 'important');
+      p.style.setProperty('padding', '0', 'important');
+      p.style.setProperty('height', '1px', 'important');
+      p.style.setProperty('min-height', '0', 'important');
+      p = p.parentElement;
+      hops++;
+    }
+  }
+
+  function scanAds(root) {
+    if (!root || root.nodeType !== 1) return;
+    if (root.matches && root.matches(AD_ATTR_SEL)) parkAd(root);
+    if (!root.querySelectorAll) return;
+    var hits = root.querySelectorAll(AD_ATTR_SEL);
+    for (var i = 0; i < hits.length; i++) parkAd(hits[i]);
+    var texts = root.querySelectorAll('div,span,p,a,strong');
+    for (var j = 0; j < texts.length; j++) {
+      var t = (texts[j].textContent || '').trim();
+      if (t.length > 12 || !AD_TEXT_RE.test(t)) continue;
+      var box = texts[j].parentElement;
+      if (box && box !== document.body && box.getBoundingClientRect().height < 420) parkAd(box);
+    }
+  }
+
   if (AD_MODE !== 'off') {
     addStyle('__tproxy_ad',
-      AD_SEL + '{position:fixed!important;left:0!important;bottom:0!important;' +
+      AD_ATTR_SEL + '{position:fixed!important;left:0!important;bottom:0!important;' +
       'opacity:0!important;pointer-events:none!important;z-index:2147483000!important;' +
-      'margin:0!important;transform:none!important;max-width:100vw!important;' +
-      'min-height:50px!important}' +
+      'margin:0!important;padding:0!important;transform:none!important;' +
+      'max-width:100vw!important;min-width:300px!important;min-height:50px!important}' +
+      '[data-tpx-ad="1"]{opacity:0!important;pointer-events:none!important}' +
       '[class*="ad-label"],[class*="adLabel"],[class*="ad-badge"],[class*="adBadge"],' +
-      '[class*="sponsored" i]{display:none!important}' +
+      '[class*="sponsored" i],[class*="lock-icon" i],[class*="proLock" i]{display:none!important}' +
       'a[href*="/plan"],a[href*="/pricing"],[class*="upgrade-banner" i],' +
-      '[class*="plan-banner" i]{display:none!important}');
+      '[class*="plan-banner" i]{display:none!important}' +
+      'button[disabled][class*="quality" i],button[disabled][class*="Quality" i]' +
+      '{opacity:1!important;pointer-events:auto!important}');
     addStyle('__tproxy_wm',
       '[class*="watermark" i],[id*="watermark" i],[class*="logo-overlay" i]{display:none!important}');
     if (FARM) {
@@ -1533,6 +1630,46 @@ const CLIENT_SHIM_SCRIPT = `(function () {
         document.cookie = '${PLAY_COOKIE}=; Path=/; Max-Age=0; SameSite=Lax';
       }
     }
+    queueScan();
+    forceQuality();
+  }
+
+  // ---- HD / 60fps の強制 ----
+  var HD_RE = /^(1080p?|1080|hd|フルhd|高画質|高品質)$/i;
+  var FPS_RE = /^(60fps|60|高フレームレート)$/i;
+  var qualityDone = 0;
+
+  function forceQuality() {
+    if (Date.now() - qualityDone < 900) return;
+    qualityDone = Date.now();
+
+    var sels = document.querySelectorAll('select');
+    for (var i = 0; i < sels.length; i++) {
+      var s = sels[i];
+      var pick = null;
+      for (var j = 0; j < s.options.length; j++) {
+        var ot = (s.options[j].textContent || '').trim();
+        if (HD_RE.test(ot) || /1080/i.test(s.options[j].value)) { pick = s.options[j]; break; }
+      }
+      if (pick && s.value !== pick.value) {
+        s.value = pick.value;
+        s.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    }
+
+    var ctl = document.querySelectorAll('button,[role="button"],[role="radio"],[role="option"],label');
+    for (var k = 0; k < ctl.length; k++) {
+      var el = ctl[k];
+      var t = (el.textContent || '').trim();
+      if (!HD_RE.test(t) && !FPS_RE.test(t)) continue;
+      if (el.disabled) el.disabled = false;
+      if (el.getAttribute('aria-disabled') === 'true') el.setAttribute('aria-disabled', 'false');
+      var on = el.getAttribute('aria-checked') === 'true' ||
+        el.getAttribute('aria-selected') === 'true' ||
+        el.getAttribute('aria-pressed') === 'true' ||
+        /(^|\\s|-)(active|selected|is-active)(\\s|$|-)/.test(el.className || '');
+      if (!on) { try { el.click(); } catch (_) {} }
+    }
   }
 
   // ---- ペイウォール / 待機画面 ----
@@ -1614,6 +1751,19 @@ const CLIENT_SHIM_SCRIPT = `(function () {
     });
   } catch (_) {}
 
+  try {
+    var origAttach = Element.prototype.attachShadow;
+    Element.prototype.attachShadow = function (init) {
+      var root = origAttach.call(this, init);
+      try {
+        new MutationObserver(function () { queueScan(root); })
+          .observe(root, { childList: true, subtree: true });
+      } catch (_) {}
+      queueScan(root);
+      return root;
+    };
+  } catch (_) {}
+
   function isGen(url) {
     return /\\/(generate|generation|inpaint|outpaint|upscale|imagine|video|render|task)s?\\b/i.test(String(url));
   }
@@ -1621,10 +1771,20 @@ const CLIENT_SHIM_SCRIPT = `(function () {
   function wait(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 
   function injectForm(body) {
-    if (!INJECT || !(body instanceof FormData)) return body;
-    if (!body.has('quality')) body.set('quality', 'hd');
-    if (!body.has('resolution')) body.set('resolution', '1080p');
-    if (!body.has('fps')) body.set('fps', '60');
+    if (!INJECT) return body;
+    if (body instanceof FormData) {
+      if (!body.has('quality')) body.set('quality', 'hd');
+      if (!body.has('resolution')) body.set('resolution', '1080p');
+      if (!body.has('fps')) body.set('fps', '60');
+      if (!body.has('plan')) body.set('plan', 'pro');
+      return body;
+    }
+    if (body instanceof URLSearchParams) {
+      if (!body.has('quality')) body.set('quality', 'hd');
+      if (!body.has('fps')) body.set('fps', '60');
+      if (!body.has('plan')) body.set('plan', 'pro');
+      return body;
+    }
     return body;
   }
 
@@ -1635,6 +1795,15 @@ const CLIENT_SHIM_SCRIPT = `(function () {
         ? String(input)
         : (input && input.url) || '';
       if (init && init.body) { try { init.body = injectForm(init.body); } catch (_) {} }
+
+      if (INJECT && isGen(url) && !init) {
+        try {
+          var qu = new URL(url, location.href);
+          if (!qu.searchParams.has('quality')) qu.searchParams.set('quality', 'hd');
+          if (!qu.searchParams.has('fps')) qu.searchParams.set('fps', '60');
+          input = qu.href;
+        } catch (_) {}
+      }
 
       function once(attempt) {
         var p;
@@ -1943,6 +2112,7 @@ const CLIENT_SHIM_SCRIPT = `(function () {
             }
           }
           queuePlaySync();
+          queueScan();
         } else if (m.type === 'attributes') {
           rewriteNode(m.target);
         }
@@ -1966,9 +2136,15 @@ const CLIENT_SHIM_SCRIPT = `(function () {
   });
 
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', function () { syncPlay(); });
+    document.addEventListener('DOMContentLoaded', function () {
+      syncPlay();
+      queueScan();
+      forceQuality();
+    });
   } else {
     syncPlay();
+    queueScan();
+    forceQuality();
   }
 })();
 `;
@@ -2139,7 +2315,7 @@ async function handleWebSocket(request, target, proxyOrigin, allowedDomains, acc
     try { upstreamWs.close(code, reason); } catch (_) {}
   };
   server.addEventListener('close', closeBoth);
- upstreamWs.addEventListener('close', closeBoth);
+  upstreamWs.addEventListener('close', closeBoth);
   server.addEventListener('error', closeBoth);
   upstreamWs.addEventListener('error', closeBoth);
   return new Response(null, { status: 101, webSocket: client });
