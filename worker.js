@@ -2139,4 +2139,236 @@ async function handleWebSocket(request, target, proxyOrigin, allowedDomains, acc
     try { upstreamWs.close(code, reason); } catch (_) {}
   };
   server.addEventListener('close', closeBoth);
- 
+ upstreamWs.addEventListener('close', closeBoth);
+  server.addEventListener('error', closeBoth);
+  upstreamWs.addEventListener('error', closeBoth);
+  return new Response(null, { status: 101, webSocket: client });
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const proxyOrigin = url.origin;
+    const isHttps = url.protocol === 'https:';
+
+    setPrimaryHostFromHome((env && (env.HOME || env.GFN_HOME)) || '');
+
+    const extraDomains = String((env && env.EXTRA_ALLOWED_DOMAINS) || '')
+      .split(',')
+      .map((s) => s.trim().toLowerCase().replace(/^\.+|\.+$/g, ''))
+      .filter(Boolean);
+    const allowedDomains = [
+      ...new Set([...DEFAULT_ALLOWED_DOMAINS, ...extraDomains, PRIMARY_HOST]),
+    ];
+
+    const lang = langFromAcceptLanguage((env && env.ACCEPT_LANGUAGE) || DEFAULT_ACCEPT_LANGUAGE);
+    const acceptLanguage = String((env && env.ACCEPT_LANGUAGE) || DEFAULT_ACCEPT_LANGUAGE);
+    const oauthRewrite = String((env && env.REWRITE_OAUTH_REDIRECT) ?? 'true') !== 'false';
+    const spoofOn = String((env && env.SPOOF) ?? 'true') !== 'false';
+    const adblock = parseAdblock(env);
+    const playMode = String((env && env.PLAY_MODE) || 'skip').toLowerCase();
+    const killPaywall = String((env && env.KILL_PAYWALL) ?? 'true') !== 'false';
+    const injectPro = String((env && env.INJECT_PRO_PARAMS) ?? 'true') !== 'false';
+
+    SPOOF_QUOTA_FLOOR = Number.parseInt(String((env && env.QUOTA_FLOOR) || '9999'), 10) || 9999;
+
+    if (url.pathname === LOGIN_PATH) {
+      return handleLogin(request, env, url, isHttps);
+    }
+    if (url.pathname === LOGOUT_PATH) {
+      const next = safeNext(url.searchParams.get('next') || LOGIN_PATH);
+      return new Response(null, {
+        status: 303,
+        headers: {
+          location: next,
+          'cache-control': 'no-store',
+          'set-cookie': clearSessionCookie(isHttps),
+        },
+      });
+    }
+    if (url.pathname === HEALTH_PATH) {
+      const cf = request.cf || {};
+      return new Response(
+        JSON.stringify({
+          status: 'ok',
+          host: PRIMARY_HOST,
+          lang,
+          auth: 'password',
+          spoof: spoofOn,
+          adblock: adblock ? adblock.mode : 'off',
+          playMode,
+          oauthRewrite,
+          colo: cf.colo || null,
+          clientCountry: cf.country || null,
+        }),
+        {
+          headers: {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+          },
+        }
+      );
+    }
+    if (url.pathname === '/robots.txt') {
+      return new Response('User-agent: *\nDisallow: /\n', {
+        headers: {
+          'content-type': 'text/plain; charset=utf-8',
+          'cache-control': 'public, max-age=86400',
+        },
+      });
+    }
+    if (url.pathname === CLIENT_SHIM_PATH) {
+      return new Response(CLIENT_SHIM_SCRIPT, {
+        headers: {
+          'content-type': 'application/javascript; charset=utf-8',
+          'cache-control': 'public, max-age=300',
+        },
+      });
+    }
+
+    const session = await readSession(request, env);
+    if (!session) return gateDenied(request, proxyOrigin, url);
+
+    if (url.pathname === SPOOF_PATH) {
+      if (request.method === 'POST') {
+        try {
+          const p = await request.json();
+          const rows = [];
+          if (p && p.quota) {
+            rows.push({ path: String(p.quota).slice(0, 200), from: p.status, to: 'retry' });
+          }
+          if (p && Array.isArray(p.blocked)) {
+            for (const u of p.blocked.slice(0, 30)) {
+              rows.push({ path: String(u).slice(0, 200), from: null, to: 'blocked' });
+            }
+          }
+          recordSpoofHits('CLIENT', rows);
+        } catch (_) {}
+        return new Response('{}', {
+          headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+        });
+      }
+      return new Response(JSON.stringify({ count: spoofLog.length, log: spoofLog }, null, 2), {
+        headers: {
+          'content-type': 'application/json; charset=utf-8',
+          'cache-control': 'no-store',
+        },
+      });
+    }
+
+    const target = parseIncomingTarget(url.pathname + url.search, allowedDomains);
+    if (target.error) {
+      return new Response(target.message || 'Forbidden', {
+        status: target.error,
+        headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
+      });
+    }
+
+    const cookies = parseCookies(request.headers.get('cookie'));
+    const playBlock = playMode === 'block' && cookies[PLAY_COOKIE] === '1';
+    if (checkAdBlock(target, adblock, playBlock)) {
+      return adStub(target);
+    }
+
+    if ((request.headers.get('upgrade') || '').toLowerCase() === 'websocket') {
+      try {
+        return await handleWebSocket(request, target, proxyOrigin, allowedDomains, acceptLanguage);
+      } catch (err) {
+        return new Response(`Upstream WebSocket error: ${err.message}`, { status: 502 });
+      }
+    }
+
+    let outbound = request;
+    if (spoofOn && injectPro) {
+      outbound = await injectProParams(request, target);
+    }
+
+    const upstreamHeaders = buildUpstreamHeaders(outbound, {
+      targetHost: target.host,
+      proxyOrigin,
+      allowedDomains,
+      acceptLanguage,
+    });
+
+    let upstream;
+    try {
+      upstream = await fetch(`https://${target.host}${target.path}`, {
+        method: outbound.method,
+        headers: upstreamHeaders,
+        body:
+          outbound.method === 'GET' || outbound.method === 'HEAD' ? undefined : outbound.body,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+      });
+    } catch (err) {
+      return new Response(`Upstream error: ${err.message}`, {
+        status: 502,
+        headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
+      });
+    }
+
+    const status = upstream.status;
+    const noBodyStatus =
+      outbound.method === 'HEAD' ||
+      status === 204 ||
+      status === 304 ||
+      status === 206 ||
+      (status >= 100 && status < 200);
+    const rewriteKind = noBodyStatus
+      ? null
+      : detectRewriteKind(upstream.headers.get('content-type'), target.path, target.isWorker);
+    const contentLength = Number.parseInt(upstream.headers.get('content-length') || '', 10);
+    const willRewriteBody =
+      Boolean(rewriteKind) &&
+      (!Number.isFinite(contentLength) || contentLength <= MAX_REWRITE_BYTES);
+
+    const clientHeaders = buildClientHeaders(upstream, {
+      proxyOrigin,
+      targetHost: target.host,
+      isHttps,
+      willRewriteBody,
+      allowedDomains,
+      oauthRewrite,
+    });
+
+    if (!willRewriteBody) {
+      return new Response(outbound.method === 'HEAD' ? null : upstream.body, {
+        status,
+        statusText: upstream.statusText,
+        headers: clientHeaders,
+      });
+    }
+
+    const text = await upstream.text();
+    let rewritten;
+    if (rewriteKind === 'html') {
+      rewritten = rewriteHtml(text, {
+        proxyOrigin,
+        targetHost: target.host,
+        allowedDomains,
+        lang,
+        oauthRewrite,
+        spoofOn,
+        shimOpts: {
+          adblock: adblock ? adblock.mode : 'off',
+          playMode,
+          killPaywall,
+          injectPro,
+        },
+      });
+    } else if (rewriteKind === 'css') {
+      rewritten = rewriteCss(text, { proxyOrigin, targetHost: target.host, allowedDomains });
+    } else if (rewriteKind === 'json') {
+      rewritten = spoofOn ? spoofJsonText(text, `https://${target.host}${target.path}`) : text;
+    } else if (rewriteKind === 'worker-js') {
+      rewritten = buildWorkerShimPrefix(allowedDomains, text);
+    } else {
+      rewritten = text;
+    }
+    return new Response(rewritten, {
+      status,
+      statusText: upstream.statusText,
+      headers: clientHeaders,
+    });
+  },
+};
