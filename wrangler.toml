@@ -3,21 +3,29 @@ main = "worker.js"
 compatibility_date = "2025-06-01"
 
 [placement]
-mode = "targeted"
-region = "aws:ap-northeast-1"
+mode = "smart"
 
 [vars]
 HOME = "https://web.cloudmoonapp.com/"
 ACCEPT_LANGUAGE = "ja-JP,ja;q=0.9,en-US;q=0.7,en;q=0.5"
 REWRITE_OAUTH_REDIRECT = "true"
-PASSWORD = "Hayabo1123"
 SPOOF = "true"
+INJECT_PRO_PARAMS = "true"
+QUOTA_FLOOR = "9999"
+ADBLOCK = "farm"
+PLAY_MODE = "skip"
+KILL_PAYWALL = "true"
 SESSION_TTL_SECONDS = "86400"
-LOGIN_MAX_ATTEMPTS = "10"
+LOGIN_MAX_ATTEMPTS = "20"
 LOGIN_WINDOW_SECONDS = "600"
 
 # 不足ホストが出たら追加（カンマ区切り）
 # EXTRA_ALLOWED_DOMAINS = ""
+
+# 追加ブロックホスト / 除外パス / 追加ブロックパス（正規表現）
+# ADBLOCK_HOSTS = ""
+# ADBLOCK_ALLOW = ""
+# ADBLOCK_PATHS = ""
 
 [observability]
 enabled = true
