@@ -1,27 +1,49 @@
-// X reverse proxy — single-file Cloudflare Worker.
+// GeForce NOW reverse proxy — single-file Cloudflare Worker.
 //
-// The Worker origin itself serves x.com (primary host). Other allowed
-// hosts (api.x.com, abs.twimg.com, video.twimg.com, t.co, ...) are
-// served under /__proxy/<host>/... and URLs in HTML/CSS/m3u8 plus
-// runtime fetch/XHR/WebSocket/Worker calls are rewritten to stay on
-// this origin, so the browser never talks to X hosts directly.
+// The Worker origin itself serves the HOME host (default play.geforcenow.com).
+// Other allowed hosts (login.nvidia.com, assets.nvidiagrid.net, ...) are served
+// under /__proxy/<host>/... and URLs in HTML/CSS plus runtime
+// fetch/XHR/WebSocket/Worker calls are rewritten to stay on this origin, so the
+// browser never talks to NVIDIA hosts directly.
 //
-// Deploy: see README.md. Optional env var EXTRA_ALLOWED_DOMAINS
-// (comma-separated) extends the host allowlist.
+// Login: OAuth redirect_uri / post_logout_redirect_uri values are rewritten to
+// this origin, otherwise the IdP would bounce the browser back to the real host
+// and the proxied session would be lost. Toggle with REWRITE_OAUTH_REDIRECT.
+//
+// Streaming media is WebRTC and flows peer-to-peer, not through the Worker;
+// only the CloudMatch signaling WebSocket is proxied.
+//
+// Deploy: wrangler deploy, then open https://<worker>.workers.dev/
 
 const PROXY_PREFIX = '/__proxy';
-const CLIENT_SHIM_PATH = '/__xproxy_client.js';
+const CLIENT_SHIM_PATH = '/__tproxy_client.js';
 const HEALTH_PATH = '/__health';
-const WORKER_QUERY_PARAM = '__xproxy_worker';
-const PRIMARY_HOST = 'x.com';
-const PRIMARY_HOSTS = new Set(['x.com', 'www.x.com', 'mobile.x.com']);
-const DEFAULT_ALLOWED_DOMAINS = ['x.com', 'twitter.com', 'twimg.com', 't.co'];
+const WORKER_QUERY_PARAM = '__tproxy_worker';
+const DEFAULT_PRIMARY_HOST = 'play.geforcenow.com';
+const DEFAULT_ALLOWED_DOMAINS = [
+  'geforcenow.com',
+  'nvidia.com',
+  'nvidiagrid.net',
+  'nvidiagrid.com',
+];
+
+const DEFAULT_ACCEPT_LANGUAGE = 'ja-JP,ja;q=0.9,en-US;q=0.7,en;q=0.5';
+
+// Resolved per request from HOME / GFN_HOME. All requests in an isolate share
+// the same env, so a module-level value is safe here.
+let PRIMARY_HOST = DEFAULT_PRIMARY_HOST;
+let PRIMARY_HOSTS = new Set([DEFAULT_PRIMARY_HOST]);
+
+function langFromAcceptLanguage(acceptLanguage) {
+  const first = String(acceptLanguage || '').split(',')[0].trim();
+  const base = first.split(/[-;]/)[0].toLowerCase();
+  return /^[a-z]{2}$/.test(base) ? base : 'ja';
+}
 
 // No access gate in this build: cookies pass through unchanged.
 function stripAuthCookie(cookieHeader) {
   return cookieHeader || undefined;
 }
-
 
 // ---- URL rewriting ----
 const HOSTNAME_RE =
@@ -31,6 +53,21 @@ const IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
 function normalizeHostname(host) {
   if (!host || typeof host !== 'string') return '';
   return host.trim().toLowerCase().replace(/\.$/, '');
+}
+
+function setPrimaryHostFromHome(home) {
+  PRIMARY_HOST = DEFAULT_PRIMARY_HOST;
+  PRIMARY_HOSTS = new Set([DEFAULT_PRIMARY_HOST]);
+  if (!home) return;
+  let host;
+  try {
+    host = normalizeHostname(new URL(String(home)).hostname);
+  } catch {
+    return;
+  }
+  if (!host || !HOSTNAME_RE.test(host)) return;
+  PRIMARY_HOST = host;
+  PRIMARY_HOSTS = new Set([host]);
 }
 
 function isAllowedHost(hostname, allowedDomains = DEFAULT_ALLOWED_DOMAINS) {
@@ -159,32 +196,55 @@ function toProxyUrl(
   return `${originPrefix}${PROXY_PREFIX}/${hostname}${suffix}`;
 }
 
+// ---- OAuth redirect_uri rewriting ----
+const OAUTH_PARAM_RE =
+  /([?&]|&amp;)(redirect_uri|post_logout_redirect_uri|returnTo|return_to)=([^&"'\s<>]+)/g;
+
+function rewriteOauthParams(text, proxyOrigin, allowedDomains, enabled) {
+  if (!enabled || !text || typeof text !== 'string') return text;
+  if (!/redirect_uri=|post_logout_redirect_uri=|returnTo=|return_to=/.test(text)) return text;
+
+  return text.replace(OAUTH_PARAM_RE, (match, sep, key, rawVal) => {
+    let decoded;
+    try {
+      decoded = decodeURIComponent(rawVal);
+    } catch {
+      return match;
+    }
+    if (!/^https?:\/\//i.test(decoded)) return match;
+    const rewritten = toProxyUrl(decoded, { proxyOrigin, allowedDomains, relative: false });
+    if (rewritten === decoded) return match;
+    return `${sep}${key}=${encodeURIComponent(rewritten)}`;
+  });
+}
+
 function rewriteLocationHeader(
   location,
-  { proxyOrigin, targetHost, allowedDomains = DEFAULT_ALLOWED_DOMAINS }
+  { proxyOrigin, targetHost, allowedDomains = DEFAULT_ALLOWED_DOMAINS, oauthRewrite = true }
 ) {
   if (!location || typeof location !== 'string') return location;
 
+  let out = location;
   if (/^https?:\/\//i.test(location) || location.startsWith('//')) {
-    return toProxyUrl(location, { proxyOrigin, allowedDomains, relative: false });
+    out = toProxyUrl(location, { proxyOrigin, allowedDomains, relative: false });
+  } else if (location.startsWith('/') && !isPrimaryHost(targetHost)) {
+    out = `${PROXY_PREFIX}/${targetHost}${location}`;
   }
 
-  if (location.startsWith('/') && !isPrimaryHost(targetHost)) {
-    return `${PROXY_PREFIX}/${targetHost}${location}`;
-  }
-
-  return location;
+  return rewriteOauthParams(out, proxyOrigin, allowedDomains, oauthRewrite);
 }
 
-function buildShimTags(allowedDomains) {
+function buildShimTags(allowedDomains, lang, oauthRewrite) {
   const clientConfig = {
     prefix: PROXY_PREFIX,
     primaryHosts: [...PRIMARY_HOSTS],
     allowedDomains,
     workerParam: WORKER_QUERY_PARAM,
+    lang,
+    oauthRewrite,
   };
   const safeJson = JSON.stringify(clientConfig).replace(/</g, '\\u003c');
-  return `<script>window.__XPROXY_CONFIG__=${safeJson};</script><script src="${CLIENT_SHIM_PATH}"></script>`;
+  return `<script>window.__TPROXY_CONFIG__=${safeJson};</script><script src="${CLIENT_SHIM_PATH}"></script>`;
 }
 
 // Match full URLs to allowed domains in HTML text/attributes
@@ -196,10 +256,17 @@ const META_CSP_RE =
   /<meta\b[^>]*http-equiv\s*=\s*["']?content-security-policy(?:-report-only)?["']?[^>]*>/gi;
 const INTEGRITY_ATTR_RE =
   /(<(?:script|link)\b[^>]*?)\s+integrity\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi;
+const HTML_LANG_RE = /(<html\b[^>]*\slang\s*=\s*["'])[^"']*(["'])/i;
 
 function rewriteHtml(
   html,
-  { proxyOrigin, targetHost, allowedDomains = DEFAULT_ALLOWED_DOMAINS }
+  {
+    proxyOrigin,
+    targetHost,
+    allowedDomains = DEFAULT_ALLOWED_DOMAINS,
+    lang = '',
+    oauthRewrite = true,
+  }
 ) {
   let out = html;
 
@@ -209,7 +276,12 @@ function rewriteHtml(
   // 2. Strip Subresource Integrity attributes on script/link tags
   out = out.replace(INTEGRITY_ATTR_RE, '$1');
 
-  // 3. Rewrite absolute URLs (https://host/...)
+  // 3. Force document language
+  if (lang) {
+    out = out.replace(HTML_LANG_RE, `$1${lang}$2`);
+  }
+
+  // 4. Rewrite absolute URLs (https://host/...)
   out = out.replace(ABS_URL_RE, (match, host) => {
     const clean = normalizeHostname(host);
     if (!isAllowedHost(clean, allowedDomains)) return match;
@@ -217,7 +289,7 @@ function rewriteHtml(
     return `${proxyOrigin}${PROXY_PREFIX}/${clean}`;
   });
 
-  // 4. Rewrite JSON-escaped absolute URLs (https:\/\/host\/...)
+  // 5. Rewrite JSON-escaped absolute URLs (https:\/\/host\/...)
   const escapedOrigin = proxyOrigin.replace(/\//g, '\\/');
   out = out.replace(ESCAPED_ABS_URL_RE, (match, host) => {
     const clean = normalizeHostname(host);
@@ -226,7 +298,7 @@ function rewriteHtml(
     return `${escapedOrigin}\\/__proxy\\/${clean}`;
   });
 
-  // 5. Rewrite protocol-relative attributes (src="//abs.twimg.com/...")
+  // 6. Rewrite protocol-relative attributes (src="//assets.nvidiagrid.net/...")
   out = out.replace(PROTO_REL_ATTR_RE, (match, prefix, host, rest = '', quote) => {
     const clean = normalizeHostname(host);
     if (!isAllowedHost(clean, allowedDomains)) return match;
@@ -236,16 +308,19 @@ function rewriteHtml(
     return `${prefix}${proxyOrigin}${PROXY_PREFIX}/${clean}${rest}${quote}`;
   });
 
-  // 6. If HTML came from a non-primary host, rewrite root-relative asset attributes
+  // 7. If HTML came from a non-primary host, rewrite root-relative asset attributes
   if (targetHost && !isPrimaryHost(targetHost)) {
     out = out.replace(
-      /(\b(?:src|href|action|poster)\s*=\s*["'])\/(?!\/|__proxy\/|__xproxy_)/gi,
+      /(\b(?:src|href|action|poster)\s*=\s*["'])\/(?!\/|__proxy\/|__tproxy_)/gi,
       `$1${PROXY_PREFIX}/${targetHost}/`
     );
   }
 
-  // 7. Inject client runtime interceptor at the very start of <head>
-  const shimTags = buildShimTags(allowedDomains);
+  // 8. Point OAuth redirect targets back at this origin
+  out = rewriteOauthParams(out, proxyOrigin, allowedDomains, oauthRewrite);
+
+  // 9. Inject client runtime interceptor at the very start of <head>
+  const shimTags = buildShimTags(allowedDomains, lang, oauthRewrite);
   const headMatch = /<head\b[^>]*>/i.exec(out);
   if (headMatch) {
     const insertAt = headMatch.index + headMatch[0].length;
@@ -311,36 +386,6 @@ function rewriteCss(
   return out;
 }
 
-function rewriteM3u8(
-  playlist,
-  { proxyOrigin, targetHost, allowedDomains = DEFAULT_ALLOWED_DOMAINS }
-) {
-  const lines = playlist.split(/\r?\n/);
-  const rewrittenLines = lines.map((line) => {
-    const trimmed = line.trim();
-    if (!trimmed) return line;
-
-    if (trimmed.startsWith('#')) {
-      return line.replace(/URI="([^"]+)"/g, (match, uri) => {
-        const nextUri = rewriteCssTarget(uri, {
-          proxyOrigin,
-          targetHost,
-          allowedDomains,
-        });
-        return `URI="${nextUri}"`;
-      });
-    }
-
-    return rewriteCssTarget(trimmed, {
-      proxyOrigin,
-      targetHost,
-      allowedDomains,
-    });
-  });
-
-  return rewrittenLines.join('\n');
-}
-
 // ---- Header rewriting ----
 const STRIP_REQUEST_HEADERS = new Set([
   'host',
@@ -388,7 +433,6 @@ const STRIP_RESPONSE_HEADERS = new Set([
   'public-key-pins-report-only',
 ]);
 
-
 function rewriteRefererToUpstream(referer, proxyOrigin, allowedDomains) {
   if (!referer || typeof referer !== 'string') return undefined;
   if (!referer.startsWith(proxyOrigin)) return referer;
@@ -407,7 +451,6 @@ function rewriteRefererToUpstream(referer, proxyOrigin, allowedDomains) {
 
   return `https://${PRIMARY_HOST}${rest.startsWith('/') ? rest : `/${rest}`}`;
 }
-
 
 function rewriteSetCookieValue(cookieStr, { isHttps, targetHost }) {
   if (!cookieStr || typeof cookieStr !== 'string') return cookieStr;
@@ -439,7 +482,7 @@ function rewriteSetCookieValue(cookieStr, { isHttps, targetHost }) {
 
     if (attrName === 'path') {
       hasPath = true;
-      // Ensure cookies from api.x.com / sub-hosts remain shared across root & /__proxy/*
+      // Ensure cookies from login.nvidia.com / CDN sub-hosts stay shared across root & /__proxy/*
       if (targetHost && !isPrimaryHost(targetHost)) {
         attrs.push('Path=/');
       } else {
@@ -458,20 +501,24 @@ function rewriteSetCookieValue(cookieStr, { isHttps, targetHost }) {
   return [nameValue, ...attrs].join('; ');
 }
 
-
 // ---- Client runtime shim ----
 const CLIENT_SHIM_SCRIPT = `(function () {
   'use strict';
-  if (window.__XPROXY_INITIALIZED__) return;
-  window.__XPROXY_INITIALIZED__ = true;
+  if (window.__TPROXY_INITIALIZED__) return;
+  window.__TPROXY_INITIALIZED__ = true;
 
-  var cfg = window.__XPROXY_CONFIG__ || {};
+  var cfg = window.__TPROXY_CONFIG__ || {};
   var PREFIX = cfg.prefix || '${PROXY_PREFIX}';
   var WORKER_PARAM = cfg.workerParam || '${WORKER_QUERY_PARAM}';
+  var OAUTH_REWRITE = cfg.oauthRewrite !== false;
   var PRIMARY = new Set(cfg.primaryHosts || ${JSON.stringify([...PRIMARY_HOSTS])});
   var ALLOWED = (cfg.allowedDomains || ${JSON.stringify(DEFAULT_ALLOWED_DOMAINS)}).map(function (d) {
     return String(d).toLowerCase();
   });
+
+  if (cfg.lang) {
+    try { document.documentElement.lang = cfg.lang; } catch (_) {}
+  }
 
   function isAllowedHost(hostname) {
     if (!hostname) return false;
@@ -484,7 +531,7 @@ const CLIENT_SHIM_SCRIPT = `(function () {
     return false;
   }
 
-  function rewriteUrl(input, isWs) {
+  function rewriteUrlCore(input, isWs) {
     if (input == null) return input;
     var raw = input instanceof URL ? input.href : String(input);
     var trimmed = raw.trim();
@@ -528,6 +575,28 @@ const CLIENT_SHIM_SCRIPT = `(function () {
       return proto + '//' + location.host + (suffix || '/');
     }
     return proto + '//' + location.host + PREFIX + '/' + host + suffix;
+  }
+
+  function fixOauth(str) {
+    if (!OAUTH_REWRITE || typeof str !== 'string') return str;
+    if (str.indexOf('redirect_uri=') === -1 && str.indexOf('returnTo=') === -1) return str;
+    return str.replace(
+      /([?&])(redirect_uri|post_logout_redirect_uri|returnTo|return_to)=([^&]+)/g,
+      function (m, sep, key, val) {
+        var dec;
+        try { dec = decodeURIComponent(val); } catch (_) { return m; }
+        if (!/^https?:\\/\\//i.test(dec)) return m;
+        var next = rewriteUrlCore(dec, false);
+        if (typeof next !== 'string' || next === dec) return m;
+        return sep + key + '=' + encodeURIComponent(next);
+      }
+    );
+  }
+
+  function rewriteUrl(input, isWs) {
+    var out = rewriteUrlCore(input, isWs);
+    if (typeof out === 'string') out = fixOauth(out);
+    return out;
   }
 
   function rewriteSrcset(val) {
@@ -594,7 +663,7 @@ const CLIENT_SHIM_SCRIPT = `(function () {
     };
   }
 
-  // 4. Patch WebSocket
+  // 4. Patch WebSocket (CloudMatch signaling)
   if (typeof window.WebSocket === 'function') {
     var OrigWebSocket = window.WebSocket;
     function PatchedWebSocket(url, protocols) {
@@ -640,7 +709,7 @@ const CLIENT_SHIM_SCRIPT = `(function () {
     window.Worker = PatchedWorker;
   }
 
-  // 7. Patch window.open
+  // 7. Patch window.open (OAuth popups)
   if (typeof window.open === 'function') {
     var origOpen = window.open.bind(window);
     window.open = function (url, target, features) {
@@ -662,7 +731,7 @@ const CLIENT_SHIM_SCRIPT = `(function () {
     });
   }
 
-  // 9. Patch document.cookie setter so X JS can set cookies without Domain=.x.com rejection
+  // 9. Patch document.cookie setter so NVIDIA JS can set cookies without Domain rejection
   try {
     var cookieDesc =
       Object.getOwnPropertyDescriptor(Document.prototype, 'cookie') ||
@@ -676,7 +745,7 @@ const CLIENT_SHIM_SCRIPT = `(function () {
         },
         set: function (val) {
           var str = String(val);
-          // Strip domain=.x.com / domain=x.com / domain=.twitter.com
+          // Strip domain=.nvidia.com / domain=.geforcenow.com / domain=.nvidiagrid.net
           str = str.replace(/;\\s*domain\\s*=\\s*[^;]+/gi, '');
           if (location.protocol !== 'https:') {
             str = str.replace(/;\\s*secure\\b/gi, '');
@@ -688,11 +757,11 @@ const CLIENT_SHIM_SCRIPT = `(function () {
     }
   } catch (_) {}
 
-  // 10. Disable ServiceWorker registration so X's sw.js doesn't bypass the proxy
+  // 10. Disable ServiceWorker registration so NVIDIA's sw.js doesn't bypass the proxy
   try {
     if (navigator && navigator.serviceWorker && typeof navigator.serviceWorker.register === 'function') {
       navigator.serviceWorker.register = function () {
-        return Promise.reject(new Error('ServiceWorker disabled by x-proxy'));
+        return Promise.reject(new Error('ServiceWorker disabled by gfn-proxy'));
       };
     }
   } catch (_) {}
@@ -815,9 +884,8 @@ const CLIENT_SHIM_SCRIPT = `(function () {
 function buildWorkerShimPrefix(allowedDomains = DEFAULT_ALLOWED_DOMAINS) {
   const safeAllowed = JSON.stringify(allowedDomains);
   const safePrimary = JSON.stringify([...PRIMARY_HOSTS]);
-  return `(function(){'use strict';if(self.__XPROXY_WORKER__)return;self.__XPROXY_WORKER__=true;var PREFIX=${JSON.stringify(PROXY_PREFIX)};var PRIMARY=new Set(${safePrimary});var ALLOWED=${safeAllowed};function isAllowed(h){if(!h)return false;h=String(h).toLowerCase().replace(/\\.$/,'');if(h===self.location.hostname.toLowerCase())return false;for(var i=0;i<ALLOWED.length;i++){var d=ALLOWED[i];if(h===d||h.endsWith('.'+d))return true;}return false;}function rw(input,isWs){if(input==null)return input;var raw=input instanceof URL?input.href:String(input);var t=raw.trim();if(!t||!/^(?:https?:|wss?:)?\\/\\//i.test(t))return input;try{var p=new URL(t.startsWith('//')?(isWs?(self.location.protocol==='https:'?'wss:':'ws:'):self.location.protocol)+t:t);var h=p.hostname.toLowerCase();if(!isAllowed(h))return input;var proto=isWs?(self.location.protocol==='https:'?'wss:':'ws:'):self.location.protocol;var s=p.pathname+p.search+p.hash;return PRIMARY.has(h)?proto+'//'+self.location.host+(s||'/'):proto+'//'+self.location.host+PREFIX+'/'+h+s;}catch(_){return input;}}if(typeof self.fetch==='function'){var of=self.fetch.bind(self);self.fetch=function(i,n){try{if(typeof i==='string'||i instanceof URL)return of(rw(i,false),n);if(typeof Request!=='undefined'&&i instanceof Request){var u=rw(i.url,false);if(u!==i.url)return of(new Request(u,i),n);}}catch(_){}return of(i,n);};}if(typeof self.XMLHttpRequest!=='undefined'){var oo=self.XMLHttpRequest.prototype.open;self.XMLHttpRequest.prototype.open=function(m,u){var a=Array.prototype.slice.call(arguments);if(a.length>=2)a[1]=rw(u,false);return oo.apply(this,a);};}if(typeof self.importScripts==='function'){var oi=self.importScripts.bind(self);self.importScripts=function(){var a=Array.prototype.slice.call(arguments).map(function(u){return rw(u,false);});return oi.apply(self,a);};}if(typeof self.WebSocket==='function'){var OW=self.WebSocket;self.WebSocket=function(u,p){return arguments.length>=2?new OW(rw(u,true),p):new OW(rw(u,true));};self.WebSocket.prototype=OW.prototype;}})();\n`;
+  return `(function(){'use strict';if(self.__TPROXY_WORKER__)return;self.__TPROXY_WORKER__=true;var PREFIX=${JSON.stringify(PROXY_PREFIX)};var PRIMARY=new Set(${safePrimary});var ALLOWED=${safeAllowed};function isAllowed(h){if(!h)return false;h=String(h).toLowerCase().replace(/\\.$/,'');if(h===self.location.hostname.toLowerCase())return false;for(var i=0;i<ALLOWED.length;i++){var d=ALLOWED[i];if(h===d||h.endsWith('.'+d))return true;}return false;}function rw(input,isWs){if(input==null)return input;var raw=input instanceof URL?input.href:String(input);var t=raw.trim();if(!t||!/^(?:https?:|wss?:)?\\/\\//i.test(t))return input;try{var p=new URL(t.startsWith('//')?(isWs?(self.location.protocol==='https:'?'wss:':'ws:'):self.location.protocol)+t:t);var h=p.hostname.toLowerCase();if(!isAllowed(h))return input;var proto=isWs?(self.location.protocol==='https:'?'wss:':'ws:'):self.location.protocol;var s=p.pathname+p.search+p.hash;return PRIMARY.has(h)?proto+'//'+self.location.host+(s||'/'):proto+'//'+self.location.host+PREFIX+'/'+h+s;}catch(_){return input;}}if(typeof self.fetch==='function'){var of=self.fetch.bind(self);self.fetch=function(i,n){try{if(typeof i==='string'||i instanceof URL)return of(rw(i,false),n);if(typeof Request!=='undefined'&&i instanceof Request){var u=rw(i.url,false);if(u!==i.url)return of(new Request(u,i),n);}}catch(_){}return of(i,n);};}if(typeof self.XMLHttpRequest!=='undefined'){var oo=self.XMLHttpRequest.prototype.open;self.XMLHttpRequest.prototype.open=function(m,u){var a=Array.prototype.slice.call(arguments);if(a.length>=2)a[1]=rw(u,false);return oo.apply(this,a);};}if(typeof self.importScripts==='function'){var oi=self.importScripts.bind(self);self.importScripts=function(){var a=Array.prototype.slice.call(arguments).map(function(u){return rw(u,false);});return oi.apply(self,a);};}if(typeof self.WebSocket==='function'){var OW=self.WebSocket;self.WebSocket=function(u,p){return arguments.length>=2?new OW(rw(u,true),p):new OW(rw(u,true));};self.WebSocket.prototype=OW.prototype;}})();\n`;
 }
-
 
 // ---- Worker entry point ----
 
@@ -828,7 +896,6 @@ function detectRewriteKind(contentType, targetPath, isWorker) {
   const pathLower = String(targetPath || '').split('?')[0].toLowerCase();
   if (ct.includes('text/html') || ct.includes('application/xhtml+xml')) return 'html';
   if (ct.includes('text/css') || pathLower.endsWith('.css')) return 'css';
-  if (ct.includes('mpegurl') || pathLower.endsWith('.m3u8')) return 'm3u8';
   if (
     isWorker &&
     (ct.includes('javascript') || ct.includes('ecmascript') ||
@@ -839,7 +906,7 @@ function detectRewriteKind(contentType, targetPath, isWorker) {
   return null;
 }
 
-function buildUpstreamHeaders(request, { targetHost, proxyOrigin, allowedDomains }) {
+function buildUpstreamHeaders(request, { targetHost, proxyOrigin, allowedDomains, acceptLanguage }) {
   const headers = new Headers();
   for (const [rawKey, value] of request.headers.entries()) {
     const key = rawKey.toLowerCase();
@@ -857,9 +924,13 @@ function buildUpstreamHeaders(request, { targetHost, proxyOrigin, allowedDomains
       headers.set('accept-encoding', 'gzip, deflate, br');
       continue;
     }
+    if (key === 'accept-language') {
+      headers.set('accept-language', acceptLanguage || value);
+      continue;
+    }
     if (key === 'sec-fetch-site') {
       if (isPrimaryHost(targetHost)) headers.set('sec-fetch-site', value);
-      else if (targetHost.endsWith('.x.com') || targetHost.endsWith('.twitter.com')) {
+      else if (targetHost.endsWith('.geforcenow.com') || targetHost.endsWith('.nvidia.com')) {
         headers.set('sec-fetch-site', 'same-site');
       } else headers.set('sec-fetch-site', 'cross-site');
       continue;
@@ -867,10 +938,14 @@ function buildUpstreamHeaders(request, { targetHost, proxyOrigin, allowedDomains
     headers.set(key, value);
   }
   if (!headers.has('accept-encoding')) headers.set('accept-encoding', 'gzip, deflate, br');
+  if (acceptLanguage) headers.set('accept-language', acceptLanguage);
   return headers;
 }
 
-function buildClientHeaders(upstream, { proxyOrigin, targetHost, isHttps, willRewriteBody, allowedDomains }) {
+function buildClientHeaders(
+  upstream,
+  { proxyOrigin, targetHost, isHttps, willRewriteBody, allowedDomains, oauthRewrite }
+) {
   const headers = new Headers();
   for (const [rawKey, value] of upstream.headers.entries()) {
     const key = rawKey.toLowerCase();
@@ -883,7 +958,10 @@ function buildClientHeaders(upstream, { proxyOrigin, targetHost, isHttps, willRe
       continue;
     }
     if (key === 'location') {
-      headers.set('location', rewriteLocationHeader(value, { proxyOrigin, targetHost, allowedDomains }));
+      headers.set(
+        'location',
+        rewriteLocationHeader(value, { proxyOrigin, targetHost, allowedDomains, oauthRewrite })
+      );
       continue;
     }
     if (key === 'access-control-allow-origin') {
@@ -903,11 +981,12 @@ function buildClientHeaders(upstream, { proxyOrigin, targetHost, isHttps, willRe
   return headers;
 }
 
-async function handleWebSocket(request, target, proxyOrigin, allowedDomains) {
+async function handleWebSocket(request, target, proxyOrigin, allowedDomains, acceptLanguage) {
   const headers = buildUpstreamHeaders(request, {
     targetHost: target.host,
     proxyOrigin,
     allowedDomains,
+    acceptLanguage,
   });
   headers.set('upgrade', 'websocket');
   if (!headers.has('origin')) headers.set('origin', `https://${PRIMARY_HOST}`);
@@ -947,19 +1026,39 @@ export default {
     const url = new URL(request.url);
     const proxyOrigin = url.origin;
     const isHttps = url.protocol === 'https:';
+
+    setPrimaryHostFromHome((env && (env.HOME || env.GFN_HOME)) || '');
+
     const extraDomains = String((env && env.EXTRA_ALLOWED_DOMAINS) || '')
       .split(',')
       .map((s) => s.trim().toLowerCase().replace(/^\.+|\.+$/g, ''))
       .filter(Boolean);
-    const allowedDomains = [...new Set([...DEFAULT_ALLOWED_DOMAINS, ...extraDomains])];
+    const allowedDomains = [
+      ...new Set([...DEFAULT_ALLOWED_DOMAINS, ...extraDomains, PRIMARY_HOST]),
+    ];
+
+    const lang = langFromAcceptLanguage((env && env.ACCEPT_LANGUAGE) || DEFAULT_ACCEPT_LANGUAGE);
+    const acceptLanguage = String((env && env.ACCEPT_LANGUAGE) || DEFAULT_ACCEPT_LANGUAGE);
+    const oauthRewrite = String((env && env.REWRITE_OAUTH_REDIRECT) ?? 'true') !== 'false';
 
     if (url.pathname === HEALTH_PATH) {
-      return new Response(JSON.stringify({ status: 'ok' }), {
-        headers: {
-          'content-type': 'application/json; charset=utf-8',
-          'cache-control': 'no-store',
-        },
-      });
+      const cf = request.cf || {};
+      return new Response(
+        JSON.stringify({
+          status: 'ok',
+          host: PRIMARY_HOST,
+          lang,
+          oauthRewrite,
+          colo: cf.colo || null,
+          clientCountry: cf.country || null,
+        }),
+        {
+          headers: {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+          },
+        }
+      );
     }
     if (url.pathname === '/robots.txt') {
       return new Response('User-agent: *\nDisallow: /\n', {
@@ -988,7 +1087,7 @@ export default {
 
     if ((request.headers.get('upgrade') || '').toLowerCase() === 'websocket') {
       try {
-        return await handleWebSocket(request, target, proxyOrigin, allowedDomains);
+        return await handleWebSocket(request, target, proxyOrigin, allowedDomains, acceptLanguage);
       } catch (err) {
         return new Response(`Upstream WebSocket error: ${err.message}`, { status: 502 });
       }
@@ -998,6 +1097,7 @@ export default {
       targetHost: target.host,
       proxyOrigin,
       allowedDomains,
+      acceptLanguage,
     });
 
     let upstream;
@@ -1039,6 +1139,7 @@ export default {
       isHttps,
       willRewriteBody,
       allowedDomains,
+      oauthRewrite,
     });
 
     if (!willRewriteBody) {
@@ -1052,11 +1153,15 @@ export default {
     const text = await upstream.text();
     let rewritten;
     if (rewriteKind === 'html') {
-      rewritten = rewriteHtml(text, { proxyOrigin, targetHost: target.host, allowedDomains });
+      rewritten = rewriteHtml(text, {
+        proxyOrigin,
+        targetHost: target.host,
+        allowedDomains,
+        lang,
+        oauthRewrite,
+      });
     } else if (rewriteKind === 'css') {
       rewritten = rewriteCss(text, { proxyOrigin, targetHost: target.host, allowedDomains });
-    } else if (rewriteKind === 'm3u8') {
-      rewritten = rewriteM3u8(text, { proxyOrigin, targetHost: target.host, allowedDomains });
     } else if (rewriteKind === 'worker-js') {
       rewritten = buildWorkerShimPrefix(allowedDomains) + text;
     } else {
