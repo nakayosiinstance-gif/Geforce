@@ -3,14 +3,14 @@
 // Access gate: 共通パスワード (PASSWORD, 既定 Hayabo1123)。
 // 成功すると HMAC 署名付きトークンが HttpOnly セッション Cookie に入る。KV 不要。
 //
-// Spoof: 上流の JSON 応答から plan / isPro / fps / 期限系のフィールドを見つけて
-// Pro 相当に書き換える。当たったパスは /__spoof にリングバッファで残るので、
-// 実際のスキーマに合わせて SPOOF_* を調整する。
+// Spoof: 上流の JSON 応答から plan / isPro / fps / 期限 / 残数 系を見つけて
+// Pro 相当に書き換える。当たったパスは /__spoof にリングバッファで残る。
+//
+// Ad farm: ADBLOCK="farm" は計測だけ落とし広告本体は通す（視聴報酬を維持）。
+// PLAY_MODE="skip" は Play 画面で広告を即スキップ、"block" は遮断。
 //
 // Google OAuth: redirect_uri は登録値と照合されるので書き換えない。
 // accounts.google.com は BREAKOUT で実ホストのまま流す。
-//
-// Deploy: wrangler deploy, then open https://<worker>.workers.dev/
 
 const PROXY_PREFIX = '/__proxy';
 const CLIENT_SHIM_PATH = '/__tproxy_client.js';
@@ -20,6 +20,7 @@ const LOGIN_PATH = '/__login';
 const LOGOUT_PATH = '/__logout';
 const WORKER_QUERY_PARAM = '__tproxy_worker';
 const SESSION_COOKIE = '__tproxy_session';
+const PLAY_COOKIE = '__tpx_play';
 
 const DEFAULT_PRIMARY_HOST = 'web.cloudmoonapp.com';
 const DEFAULT_ALLOWED_DOMAINS = [
@@ -44,9 +45,11 @@ const DEFAULT_ACCEPT_LANGUAGE = 'ja-JP,ja;q=0.9,en-US;q=0.7,en;q=0.5';
 const DEFAULT_SESSION_TTL = 86400;
 const DEFAULT_LOGIN_MAX_ATTEMPTS = 10;
 const DEFAULT_LOGIN_WINDOW = 600;
+const UPSTREAM_TIMEOUT_MS = 25000;
 
 let PRIMARY_HOST = DEFAULT_PRIMARY_HOST;
 let PRIMARY_HOSTS = new Set([DEFAULT_PRIMARY_HOST]);
+let SPOOF_QUOTA_FLOOR = 9999;
 
 function langFromAcceptLanguage(acceptLanguage) {
   const first = String(acceptLanguage || '').split(',')[0].trim();
@@ -55,13 +58,32 @@ function langFromAcceptLanguage(acceptLanguage) {
 }
 
 // ---- URL rewriting ----
-const HOSTNAME_RE =
-  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+const HOST_LABEL = '[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?';
+const HOSTNAME_RE = new RegExp(`^${HOST_LABEL}(?:\\.${HOST_LABEL})+$`, 'i');
+const HOSTPORT_RE = new RegExp(`^(${HOST_LABEL}(?:\\.${HOST_LABEL})+)(?::(\\d{1,5}))?$`, 'i');
 const IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
 
 function normalizeHostname(host) {
   if (!host || typeof host !== 'string') return '';
   return host.trim().toLowerCase().replace(/\.$/, '');
+}
+
+function splitHostPort(host) {
+  const clean = normalizeHostname(host);
+  const i = clean.lastIndexOf(':');
+  return i === -1 ? [clean, ''] : [clean.slice(0, i), clean.slice(i)];
+}
+
+function parseHostPort(raw) {
+  const clean = normalizeHostname(raw);
+  if (!clean || clean.length > 260) return null;
+  const m = HOSTPORT_RE.exec(clean);
+  if (!m) return null;
+  if (m[2]) {
+    const port = Number.parseInt(m[2], 10);
+    if (!(port > 0 && port <= 65535)) return null;
+  }
+  return m[2] ? `${m[1]}:${m[2]}` : m[1];
 }
 
 function setPrimaryHostFromHome(home) {
@@ -95,11 +117,11 @@ function isAllowedHost(hostname, allowedDomains = DEFAULT_ALLOWED_DOMAINS) {
 }
 
 function isPrimaryHost(hostname) {
-  return PRIMARY_HOSTS.has(normalizeHostname(hostname));
+  return PRIMARY_HOSTS.has(splitHostPort(hostname)[0]);
 }
 
 function isBreakoutHost(hostname) {
-  return BREAKOUT_HOSTS.has(normalizeHostname(hostname));
+  return BREAKOUT_HOSTS.has(splitHostPort(hostname)[0]);
 }
 
 function stripInternalQueryParams(rawPath) {
@@ -147,13 +169,18 @@ function parseIncomingTarget(rawReqUrl, allowedDomains = DEFAULT_ALLOWED_DOMAINS
       targetPath = `/${rest.slice(queryIdx)}`;
     }
 
-    const normalizedHost = normalizeHostname(hostPart);
-    if (!isAllowedHost(normalizedHost, allowedDomains)) {
+    const normalizedHost = parseHostPort(hostPart);
+    if (!normalizedHost) {
+      return { error: 403, message: `Bad host: ${hostPart}` };
+    }
+    const hostname = splitHostPort(normalizedHost)[0];
+    if (!isAllowedHost(hostname, allowedDomains)) {
       return { error: 403, message: `Host not allowed: ${hostPart}` };
     }
 
     return {
       host: normalizedHost,
+      hostname,
       path: targetPath,
       isPrimary: isPrimaryHost(normalizedHost),
       isWorker,
@@ -162,6 +189,7 @@ function parseIncomingTarget(rawReqUrl, allowedDomains = DEFAULT_ALLOWED_DOMAINS
 
   return {
     host: PRIMARY_HOST,
+    hostname: PRIMARY_HOST,
     path: cleanUrl.startsWith('/') ? cleanUrl : `/${cleanUrl}`,
     isPrimary: true,
     isWorker,
@@ -201,11 +229,13 @@ function toProxyUrl(
     return `${originPrefix}${suffix || '/'}`;
   }
 
+  const hostPart = normalizeHostname(parsed.host);
+
   if (protocolRelative && relative) {
-    return `${PROXY_PREFIX}/${hostname}${suffix}`;
+    return `${PROXY_PREFIX}/${hostPart}${suffix}`;
   }
 
-  return `${originPrefix}${PROXY_PREFIX}/${hostname}${suffix}`;
+  return `${originPrefix}${PROXY_PREFIX}/${hostPart}${suffix}`;
 }
 
 // ---- OAuth redirect_uri rewriting ----
@@ -257,7 +287,7 @@ function rewriteLocationHeader(
   return rewriteOauthParams(out, proxyOrigin, allowedDomains, oauthRewrite);
 }
 
-function buildShimTags(allowedDomains, lang, oauthRewrite) {
+function buildShimTags(allowedDomains, lang, oauthRewrite, opts = {}) {
   const clientConfig = {
     prefix: PROXY_PREFIX,
     primaryHosts: [...PRIMARY_HOSTS],
@@ -266,21 +296,27 @@ function buildShimTags(allowedDomains, lang, oauthRewrite) {
     workerParam: WORKER_QUERY_PARAM,
     lang,
     oauthRewrite,
+    adblock: opts.adblock || 'off',
+    playMode: opts.playMode || 'skip',
+    killPaywall: opts.killPaywall !== false,
+    injectPro: opts.injectPro !== false,
   };
   const safeJson = JSON.stringify(clientConfig).replace(/</g, '\\u003c');
   return `<script>window.__TPROXY_CONFIG__=${safeJson};</script><script src="${CLIENT_SHIM_PATH}"></script>`;
 }
 
-const ABS_URL_RE = /https?:\/\/([a-z0-9.-]+)(?=\/|["'\s<>),\\]|$)/gi;
-const ESCAPED_ABS_URL_RE = /https?:\\\/\\\/([a-z0-9.-]+)(?=\\\/|["'\s<>),]|$)/gi;
+const HOSTPORT_GROUP = '([a-z0-9.-]+(?::\\d{1,5})?)';
+const ABS_URL_RE = new RegExp(`https?:\\/\\/${HOSTPORT_GROUP}(?=\\/|["'\\s<>),\\\\]|$)`, 'gi');
+const ESCAPED_ABS_URL_RE = new RegExp(`https?:\\\\\\/\\\\\\/${HOSTPORT_GROUP}(?=\\\\\\/|["'\\s<>),]|$)`, 'gi');
 const PROTO_REL_ATTR_RE =
-  /(\b(?:src|href|poster|action|content)\s*=\s*["'])\/\/([a-z0-9.-]+)(\/[^"']*)?(["'])/gi;
+  /(\b(?:src|href|poster|action|content)\s*=\s*["'])\/\/([a-z0-9.-]+(?::\d{1,5})?)(\/[^"']*)?(["'])/gi;
 const META_CSP_RE =
   /<meta\b[^>]*http-equiv\s*=\s*["']?content-security-policy(?:-report-only)?["']?[^>]*>/gi;
 const INTEGRITY_ATTR_RE =
   /(<(?:script|link)\b[^>]*?)\s+integrity\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi;
 const HTML_LANG_RE = /(<html\b[^>]*\slang\s*=\s*["'])[^"']*(["'])/i;
 const BASE_HREF_RE = /(<base\b[^>]*\bhref\s*=\s*["'])([^"']*)(["'])/i;
+const IFRAME_TAG_RE = /<iframe\b[^>]*>/gi;
 
 function rewriteHtml(
   html,
@@ -290,12 +326,20 @@ function rewriteHtml(
     allowedDomains = DEFAULT_ALLOWED_DOMAINS,
     lang = '',
     oauthRewrite = true,
+    shimOpts = {},
   }
 ) {
   let out = html;
 
   out = out.replace(META_CSP_RE, '');
   out = out.replace(INTEGRITY_ATTR_RE, '$1');
+
+  out = out.replace(IFRAME_TAG_RE, (tag) => {
+    let next = tag;
+    if (!/\ballowfullscreen\b/i.test(next)) next = next.replace(/^<iframe\b/i, '<iframe allowfullscreen');
+    if (!/\bwebkitallowfullscreen\b/i.test(next)) next = next.replace(/^<iframe\b/i, '<iframe webkitallowfullscreen');
+    return next;
+  });
 
   if (lang) {
     out = out.replace(HTML_LANG_RE, `$1${lang}$2`);
@@ -318,30 +362,33 @@ function rewriteHtml(
   });
 
   out = out.replace(ABS_URL_RE, (match, host) => {
-    const clean = normalizeHostname(host);
+    const [hn, port] = splitHostPort(host);
+    const clean = normalizeHostname(hn);
     if (!isAllowedHost(clean, allowedDomains)) return match;
     if (isBreakoutHost(clean)) return match;
     if (isPrimaryHost(clean)) return proxyOrigin;
-    return `${proxyOrigin}${PROXY_PREFIX}/${clean}`;
+    return `${proxyOrigin}${PROXY_PREFIX}/${clean}${port}`;
   });
 
   const escapedOrigin = proxyOrigin.replace(/\//g, '\\/');
   out = out.replace(ESCAPED_ABS_URL_RE, (match, host) => {
-    const clean = normalizeHostname(host);
+    const [hn, port] = splitHostPort(host);
+    const clean = normalizeHostname(hn);
     if (!isAllowedHost(clean, allowedDomains)) return match;
     if (isBreakoutHost(clean)) return match;
     if (isPrimaryHost(clean)) return escapedOrigin;
-    return `${escapedOrigin}\\/__proxy\\/${clean}`;
+    return `${escapedOrigin}\\/__proxy\\/${clean}${port}`;
   });
 
   out = out.replace(PROTO_REL_ATTR_RE, (match, prefix, host, rest = '', quote) => {
-    const clean = normalizeHostname(host);
+    const [hn, port] = splitHostPort(host);
+    const clean = normalizeHostname(hn);
     if (!isAllowedHost(clean, allowedDomains)) return match;
     if (isBreakoutHost(clean)) return match;
     if (isPrimaryHost(clean)) {
       return `${prefix}${proxyOrigin}${rest}${quote}`;
     }
-    return `${prefix}${proxyOrigin}${PROXY_PREFIX}/${clean}${rest}${quote}`;
+    return `${prefix}${proxyOrigin}${PROXY_PREFIX}/${clean}${port}${rest}${quote}`;
   });
 
   if (targetHost && !isPrimaryHost(targetHost) && !isBreakoutHost(targetHost)) {
@@ -353,7 +400,7 @@ function rewriteHtml(
 
   out = rewriteOauthParams(out, proxyOrigin, allowedDomains, oauthRewrite);
 
-  const shimTags = buildShimTags(allowedDomains, lang, oauthRewrite);
+  const shimTags = buildShimTags(allowedDomains, lang, oauthRewrite, shimOpts);
   const headMatch = /<head\b[^>]*>/i.exec(out);
   if (headMatch) {
     const insertAt = headMatch.index + headMatch[0].length;
@@ -412,8 +459,116 @@ function rewriteCss(
   return out;
 }
 
+// ---- Ad block ----
+const AD_HARD_HOSTS = [
+  'google-analytics.com',
+  'analytics.google.com',
+  'googletagmanager.com',
+  'scorecardresearch.com',
+  'quantserve.com',
+  'moatads.com',
+  'adsafeprotected.com',
+  'doubleverify.com',
+  'hotjar.com',
+  'clarity.ms',
+  'sentry.io',
+  'bugsnag.com',
+  'segment.io',
+  'mixpanel.com',
+];
+const AD_SOFT_HOSTS = [
+  'doubleclick.net',
+  'googlesyndication.com',
+  'googleadservices.com',
+  'amazon-adsystem.com',
+  'criteo.com',
+  'criteo.net',
+  'taboola.com',
+  'outbrain.com',
+  'pubmatic.com',
+  'rubiconproject.com',
+  'openx.net',
+  'casalemedia.com',
+  'adnxs.com',
+  'smartadserver.com',
+  'adsrvr.org',
+  'imasdk.googleapis.com',
+];
+const AD_DEFAULT_ALLOW = [
+  /^\/api\/(?:.*\/)?(?:reward|complete|finish|claim|credit|ad_?status)/i,
+];
+const GIF_1X1 = Uint8Array.from(
+  atob('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'),
+  (c) => c.charCodeAt(0)
+);
+
+function splitList(v) {
+  return String(v || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function toRe(s) {
+  try {
+    return new RegExp(s, 'i');
+  } catch {
+    return null;
+  }
+}
+
+function parseAdblock(env) {
+  const mode = String((env && env.ADBLOCK) || 'off').toLowerCase();
+  if (mode === 'off' || mode === 'false' || mode === '0') return null;
+  return {
+    mode,
+    farm: mode !== 'block',
+    extra: splitList(env && env.ADBLOCK_HOSTS).map((s) => s.toLowerCase()),
+    allow: [...AD_DEFAULT_ALLOW, ...splitList(env && env.ADBLOCK_ALLOW).map(toRe)],
+    paths: splitList(env && env.ADBLOCK_PATHS).map(toRe),
+  };
+}
+
+function hostIn(host, list) {
+  return list.some((d) => host === d || host.endsWith(`.${d}`));
+}
+
+function checkAdBlock(target, cfg, playBlock) {
+  if (!cfg) return null;
+  for (const re of cfg.allow) if (re && re.test(target.path)) return null;
+  for (const re of cfg.paths) if (re && re.test(target.path)) return 'hard';
+  if (hostIn(target.hostname, AD_HARD_HOSTS) || hostIn(target.hostname, cfg.extra)) return 'hard';
+  if (playBlock || !cfg.farm) {
+    if (hostIn(target.hostname, AD_SOFT_HOSTS)) return 'hard';
+  }
+  return null;
+}
+
+function adStub(target) {
+  const p = target.path.split('?')[0].toLowerCase();
+  if (p.endsWith('.js') || p.endsWith('.mjs')) {
+    return new Response('/* tproxy:adblock */', {
+      headers: {
+        'content-type': 'application/javascript; charset=utf-8',
+        'cache-control': 'public, max-age=600',
+      },
+    });
+  }
+  if (/\.(gif|png|jpe?g|webp)$/.test(p)) {
+    return new Response(GIF_1X1, {
+      headers: { 'content-type': 'image/gif', 'cache-control': 'public, max-age=600' },
+    });
+  }
+  if (p.endsWith('.css')) {
+    return new Response('', { headers: { 'content-type': 'text/css; charset=utf-8' } });
+  }
+  return new Response('{}', {
+    status: 200,
+    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+  });
+}
+
 // ---- Pro spoof ----
-// 上流 JSON のフィールド名で判定する。スキーマが変わったらここを直す。
 const SPOOF_STRING_MAP = {
   plan: ['free', 'basic', 'normal', 'standard', 'trial', 'guest'],
   plantype: ['free', 'basic', 'normal', 'standard', 'trial'],
@@ -425,8 +580,6 @@ const SPOOF_STRING_MAP = {
   subscriptiontype: ['free', 'basic', 'normal'],
   subtype: ['free', 'basic', 'normal'],
   usertype: ['free', 'normal', 'guest'],
-  level: ['free', 'basic'],
-  tier: ['free', 'basic'],
 };
 const SPOOF_BOOL_KEYS = new Set([
   'ispro', 'isvip', 'ispremium', 'ispaid', 'isunlimited',
@@ -440,6 +593,23 @@ const SPOOF_EXPIRY_KEYS = new Set([
   'expireat', 'expiresat', 'expiretime', 'expiredat', 'endtime',
   'expire_at', 'expires_at', 'vipendtime',
 ]);
+const SPOOF_QUOTA_KEYS = new Set([
+  'remaining', 'remain', 'left', 'balance', 'credit', 'credits', 'tickets',
+  'coins', 'points', 'remainingcount', 'remaincount', 'leftcount', 'quotaleft',
+]);
+const SPOOF_WATERMARK_KEYS = new Set([
+  'watermark', 'haswatermark', 'showwatermark', 'watermarked', 'wmark',
+]);
+const SPOOF_FEATURE_KEYS = new Set([
+  'hd', 'fullhd', 'highres', 'canhd', 'allowhd', 'hdallowed', 'allow60fps', 'can60fps',
+]);
+const SPOOF_QUALITY_KEYS = new Set([
+  'quality', 'maxquality', 'maxresolution', 'resolution', 'videoquality',
+]);
+const SPOOF_QUALITY_MAP = {
+  sd: 'hd', '480': '1080p', '480p': '1080p', '720': '1080p', '720p': '1080p',
+  low: 'hd', normal: 'hd', standard: 'hd',
+};
 const SPOOF_YEAR_MS = 31536000000;
 
 function matchCase(source, target) {
@@ -455,14 +625,35 @@ function spoofValue(key, value) {
   if (SPOOF_FPS_KEYS.has(k) && typeof value === 'number' && value > 0 && value < 60) {
     return { value: 60 };
   }
+  if (SPOOF_QUOTA_KEYS.has(k) && typeof value === 'number' && value >= 0 && value < 1000) {
+    return { value: SPOOF_QUOTA_FLOOR };
+  }
+  if (SPOOF_WATERMARK_KEYS.has(k) && value === true) return { value: false };
+  if (SPOOF_FEATURE_KEYS.has(k) && value === false) return { value: true };
+
+  if (SPOOF_QUALITY_KEYS.has(k) && typeof value === 'string') {
+    const mapped = SPOOF_QUALITY_MAP[value.toLowerCase()];
+    if (mapped) return { value: matchCase(value, mapped) };
+  }
+
+  if (SPOOF_EXPIRY_KEYS.has(k)) {
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+      const ms = value < 1e12 ? value * 1000 : value;
+      if (ms < Date.now()) {
+        const next = Date.now() + SPOOF_YEAR_MS;
+        return { value: value < 1e12 ? Math.floor(next / 1000) : next };
+      }
+    }
+    if (typeof value === 'string') {
+      const t = Date.parse(value);
+      if (Number.isFinite(t) && t < Date.now()) {
+        return { value: new Date(Date.now() + SPOOF_YEAR_MS).toISOString() };
+      }
+    }
+  }
+
   if (SPOOF_BOOL_KEYS.has(k) && value === false) {
     return { value: true };
-  }
-  if (SPOOF_EXPIRY_KEYS.has(k) && typeof value === 'string') {
-    const t = Date.parse(value);
-    if (Number.isFinite(t) && t < Date.now()) {
-      return { value: new Date(Date.now() + SPOOF_YEAR_MS).toISOString() };
-    }
   }
 
   const map = SPOOF_STRING_MAP[k];
@@ -500,6 +691,7 @@ function spoofWalk(value, path, hits, depth) {
 const spoofLog = [];
 
 function recordSpoofHits(url, hits) {
+  if (!hits || !hits.length) return;
   spoofLog.push({ at: new Date().toISOString(), url, hits });
   if (spoofLog.length > 100) spoofLog.shift();
 }
@@ -519,6 +711,48 @@ function spoofJsonText(text, label) {
 
   recordSpoofHits(label, hits);
   return JSON.stringify(out);
+}
+
+const INJECT_RULES = [
+  {
+    path: /\/(generate|generation|inpaint|outpaint|upscale|imagine|video|render|task)s?\b/i,
+    json: { quality: 'hd', resolution: '1080p', fps: 60 },
+  },
+];
+
+async function injectProParams(request, target) {
+  if (request.method !== 'POST') return request;
+  const ct = String(request.headers.get('content-type') || '').toLowerCase();
+  if (!ct.includes('application/json')) return request;
+  const rule = INJECT_RULES.find((r) => r.path.test(target.path));
+  if (!rule) return request;
+
+  let body;
+  try {
+    const raw = await request.clone().text();
+    if (!raw || raw.length > 262144) return request;
+    body = JSON.parse(raw);
+  } catch {
+    return request;
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return request;
+
+  const added = [];
+  for (const [k, v] of Object.entries(rule.json)) {
+    if (k in body) continue;
+    body[k] = v;
+    added.push({ path: `$.${k}`, from: null, to: v });
+  }
+  if (!added.length) return request;
+
+  recordSpoofHits(`REQ https://${target.host}${target.path}`, [
+    ...added,
+    { path: '$.__keys', from: null, to: Object.keys(body).join(',').slice(0, 400) },
+  ]);
+
+  const headers = new Headers(request.headers);
+  headers.delete('content-length');
+  return new Request(request.url, { method: 'POST', headers, body: JSON.stringify(body) });
 }
 
 // ---- Access gate ----
@@ -783,6 +1017,8 @@ async function handleLogin(request, env, url, isHttps) {
     return loginResponse(renderLogin({ error: 'パスワードが違います。', next }), 401);
   }
 
+  attempts.delete(ip);
+
   const ttl = sessionTtl(env);
   const token = await signSession(password, Date.now() + ttl * 1000);
   return new Response(null, {
@@ -853,7 +1089,7 @@ function rewriteRefererToUpstream(referer, proxyOrigin, allowedDomains) {
     const slashIdx = after.indexOf('/');
     const host = slashIdx === -1 ? after : after.slice(0, slashIdx);
     const path = slashIdx === -1 ? '/' : after.slice(slashIdx);
-    if (isAllowedHost(host, allowedDomains)) {
+    if (isAllowedHost(splitHostPort(host)[0], allowedDomains)) {
       return `https://${host}${path}`;
     }
   }
@@ -866,6 +1102,7 @@ function rewriteSetCookieValue(cookieStr, { isHttps, targetHost }) {
 
   const segments = cookieStr.split(';');
   const nameValue = segments[0].trim();
+  const prefixed = /^__(?:Host|Secure)-/i.test(nameValue);
   const attrs = [];
   let hasPath = false;
 
@@ -879,7 +1116,11 @@ function rewriteSetCookieValue(cookieStr, { isHttps, targetHost }) {
 
     if (attrName === 'domain') continue;
 
-    if (!isHttps && attrName === 'secure') continue;
+    if (attrName === 'secure') {
+      if (!isHttps && !prefixed) continue;
+      attrs.push('Secure');
+      continue;
+    }
     if (!isHttps && attrName === 'samesite' && attrVal.toLowerCase() === 'none') {
       attrs.push('SameSite=Lax');
       continue;
@@ -887,11 +1128,11 @@ function rewriteSetCookieValue(cookieStr, { isHttps, targetHost }) {
 
     if (attrName === 'path') {
       hasPath = true;
-      if (targetHost && !isPrimaryHost(targetHost) && !isBreakoutHost(targetHost)) {
-        attrs.push('Path=/');
-      } else {
-        attrs.push(`Path=${attrVal || '/'}`);
-      }
+      attrs.push(
+        prefixed || (targetHost && !isPrimaryHost(targetHost) && !isBreakoutHost(targetHost))
+          ? 'Path=/'
+          : `Path=${attrVal || '/'}`
+      );
       continue;
     }
 
@@ -915,7 +1156,12 @@ const CLIENT_SHIM_SCRIPT = `(function () {
   var PREFIX = cfg.prefix || '${PROXY_PREFIX}';
   var WORKER_PARAM = cfg.workerParam || '${WORKER_QUERY_PARAM}';
   var OAUTH_REWRITE = cfg.oauthRewrite !== false;
-  var PRIMARY = new Set(cfg.primaryHosts || ${JSON.stringify([...PRIMARY_HOSTS])});
+  var AD_MODE = cfg.adblock || 'off';
+  var FARM = AD_MODE === 'farm';
+  var PLAY_MODE = cfg.playMode || 'skip';
+  var KILL_PAYWALL = cfg.killPaywall !== false;
+  var INJECT = cfg.injectPro !== false;
+  var PRIMARY = new Set(cfg.primaryHosts || ${JSON.stringify([...DEFAULT_ALLOWED_DOMAINS.slice(0, 1)])});
   var ALLOWED = (cfg.allowedDomains || ${JSON.stringify(DEFAULT_ALLOWED_DOMAINS)}).map(function (d) {
     return String(d).toLowerCase();
   });
@@ -927,11 +1173,17 @@ const CLIENT_SHIM_SCRIPT = `(function () {
     try { document.documentElement.lang = cfg.lang; } catch (_) {}
   }
 
+  function splitHostPort(h) {
+    var s = String(h).toLowerCase();
+    var i = s.lastIndexOf(':');
+    return i === -1 ? [s, ''] : [s.slice(0, i), s.slice(i)];
+  }
+
   function isAllowedHost(hostname) {
     if (!hostname) return false;
-    var h = String(hostname).toLowerCase().replace(/\\.$/, '');
+    var h = splitHostPort(hostname)[0].replace(/\\.$/, '');
     if (BREAKOUT.indexOf(h) !== -1) return false;
-    if (h === location.hostname.toLowerCase()) return false;
+    if (h === splitHostPort(location.hostname)[0]) return false;
     for (var i = 0; i < ALLOWED.length; i++) {
       var d = ALLOWED[i];
       if (h === d || h.endsWith('.' + d)) return true;
@@ -1006,7 +1258,7 @@ const CLIENT_SHIM_SCRIPT = `(function () {
     if (PRIMARY.has(host)) {
       return proto + '//' + location.host + (suffix || '/');
     }
-    return proto + '//' + location.host + PREFIX + '/' + host + suffix;
+    return proto + '//' + location.host + PREFIX + '/' + parsed.host.toLowerCase() + suffix;
   }
 
   function fixOauth(str) {
@@ -1070,21 +1322,294 @@ const CLIENT_SHIM_SCRIPT = `(function () {
     } catch (_) {}
   }
 
+  function addStyle(id, css) {
+    if (document.getElementById(id)) return;
+    var s = document.createElement('style');
+    s.id = id;
+    s.textContent = css;
+    (document.head || document.documentElement).appendChild(s);
+  }
+
+  // ---- 広告の退避 ----
+  var AD_SEL = 'ins.adsbygoogle,[id*="adslot"],[id*="ad-slot"],[id*="google_ads"],' +
+    '[id*="div-gpt-ad"],[class*="adslot"],[class*="ad-slot"],[class*="ad-banner"],' +
+    '[class*="ad-container"],[data-ad-client],[data-ad-slot],' +
+    'iframe[src*="doubleclick.net"],iframe[src*="googlesyndication.com"],' +
+    'iframe[src*="amazon-adsystem.com"]';
+  var PLAY_AD_SEL = '#ima-ad-container,.ima-ad-container,[class*="videoAdUi"],' +
+    '[id*="ad-overlay"],[class*="ad-overlay"],[class*="adOverlay"],' +
+    '[class*="preroll"],[class*="Preroll"],[class*="adCountdown"],[class*="ad-countdown"]';
+
+  if (AD_MODE !== 'off') {
+    addStyle('__tproxy_ad',
+      AD_SEL + '{' + (FARM
+        ? 'position:fixed!important;left:0!important;bottom:0!important;' +
+          'width:320px!important;height:100px!important;opacity:0!important;' +
+          'pointer-events:none!important;z-index:2147483000!important;' +
+          'margin:0!important;transform:none!important;overflow:hidden!important'
+        : 'display:none!important') + '}');
+    addStyle('__tproxy_wm',
+      '[class*="watermark" i],[id*="watermark" i],[class*="logo-overlay" i]{display:none!important}');
+    if (FARM) {
+      try { Object.defineProperty(document, 'hidden', { get: function () { return false; }, configurable: true }); } catch (_) {}
+      try { Object.defineProperty(document, 'visibilityState', { get: function () { return 'visible'; }, configurable: true }); } catch (_) {}
+    }
+  }
+
+  // ---- Play 画面: 広告スキップ / 全画面 ----
+  var playTimer = null;
+  var playStart = 0;
+  var seeking = new WeakSet();
+  var lastGood = new WeakMap();
+
+  try {
+    Object.defineProperty(Document.prototype, 'fullscreenEnabled', {
+      get: function () { return true; }, configurable: true,
+    });
+  } catch (_) {}
+
+  function adRoot() {
+    return document.querySelector(PLAY_AD_SEL);
+  }
+
+  function mainVideo() {
+    var vs = document.querySelectorAll('video');
+    var best = null;
+    var bestArea = 0;
+    for (var i = 0; i < vs.length; i++) {
+      var r = vs[i].getBoundingClientRect();
+      var a = r.width * r.height;
+      if (a > bestArea) { bestArea = a; best = vs[i]; }
+    }
+    return best;
+  }
+
+  function adVideo(mv) {
+    var root = adRoot();
+    if (root) {
+      var v = root.querySelector('video');
+      if (v) return v;
+    }
+    var vs = document.querySelectorAll('video');
+    for (var i = 0; i < vs.length; i++) {
+      if (vs[i] === mv) continue;
+      if (vs[i].duration && vs[i].duration < 120) return vs[i];
+    }
+    return null;
+  }
+
+  function clickSkip() {
+    var c = document.querySelectorAll(
+      '.videoAdUiSkipButton,button,[role="button"],div[class*="kip"],span[class*="kip"]'
+    );
+    for (var i = 0; i < c.length; i++) {
+      var t = (c[i].textContent || '').trim();
+      if (!/スキップ|Skip/i.test(t)) continue;
+      var r = c[i].getBoundingClientRect();
+      if (r.width < 4 || r.height < 4) continue;
+      try { c[i].click(); } catch (_) {}
+      return true;
+    }
+    return false;
+  }
+
+  function tickPlay() {
+    var mv = mainVideo();
+    if (!mv) return;
+    var av = adVideo(mv);
+
+    if (av && av !== mv) {
+      if (!seeking.has(av) && av.readyState >= 2 && av.duration > 0 && av.currentTime > 0.3) {
+        seeking.add(av);
+        try { av.currentTime = Math.max(0, av.duration - 0.05); } catch (_) {}
+      }
+      clickSkip();
+      mv.dataset.tpxResume = '1';
+      return;
+    }
+
+    if (PLAY_MODE === 'block') {
+      var root = adRoot();
+      if (root) {
+        if (!playStart) playStart = Date.now();
+        if (Date.now() - playStart > 1800 && !adVideo(mv)) {
+          root.style.setProperty('display', 'none', 'important');
+          if (mv.paused) mv.play().catch(function () {});
+        }
+        return;
+      }
+      playStart = 0;
+    }
+
+    var saved = lastGood.get(mv);
+    if (saved && mv.currentTime < saved - 2) {
+      try { mv.currentTime = saved; } catch (_) {}
+    }
+    if (mv.paused && mv.dataset.tpxResume === '1' && !mv.ended) {
+      mv.dataset.tpxResume = '';
+      mv.play().catch(function () {});
+    }
+    if (!mv.paused && !mv.ended) lastGood.set(mv, mv.currentTime);
+  }
+
+  function goFullscreen(v) {
+    var box = v.closest('[class*="player"],[class*="Player"],[class*="video"],[class*="Video"]') || v;
+    var fn = box.requestFullscreen || box.webkitRequestFullscreen;
+    if (fn) { try { fn.call(box); } catch (_) {} return; }
+    fn = v.requestFullscreen || v.webkitRequestFullscreen;
+    if (fn) { try { fn.call(v); } catch (_) {} return; }
+    if (v.webkitEnterFullscreen) { try { v.webkitEnterFullscreen(); } catch (_) {} }
+  }
+
+  function ensureFullBtn() {
+    if (document.getElementById('__tpx_fs') || !document.querySelector('video')) return;
+    var b = document.createElement('button');
+    b.id = '__tpx_fs';
+    b.type = 'button';
+    b.textContent = '全画面';
+    b.style.cssText =
+      'position:fixed;right:12px;bottom:96px;z-index:2147483600;padding:8px 12px;' +
+      'border-radius:999px;border:0;background:#000c;color:#fff;font:600 13px/1 system-ui;' +
+      'cursor:pointer;opacity:.8';
+    b.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      var v = mainVideo() || document.querySelector('video');
+      if (v) goFullscreen(v);
+    }, true);
+    document.body.appendChild(b);
+  }
+
+  function isPlayRoute() {
+    if (/\\/(?:play|watch|movie|video|v)\\/|\\/(?:play|watch)(?:$|[?#])/i.test(location.pathname)) return true;
+    return !!document.querySelector('#ima-ad-container,.videoAdUi,[class*="adVideo"],[class*="ad-overlay"]');
+  }
+
+  function syncPlay() {
+    var on = isPlayRoute();
+    if (on) {
+      if (PLAY_MODE === 'block' && document.cookie.indexOf('${PLAY_COOKIE}=1') === -1) {
+        document.cookie = '${PLAY_COOKIE}=1; Path=/; SameSite=Lax';
+      }
+      if (!playTimer) playTimer = setInterval(tickPlay, 350);
+      ensureFullBtn();
+    } else if (playTimer) {
+      clearInterval(playTimer);
+      playTimer = null;
+      playStart = 0;
+      if (document.cookie.indexOf('${PLAY_COOKIE}=') !== -1) {
+        document.cookie = '${PLAY_COOKIE}=; Path=/; Max-Age=0; SameSite=Lax';
+      }
+    }
+  }
+
+  // ---- ペイウォール ----
+  var PAY_RE = /プロプラン|Proプラン|プレミアム|アップグレード|プランを変更|残り\\s*\\d|上限に達|クレジットが不足|チケットが不足/;
+  var CLOSE_RE = /^(閉じる|あとで|あとで見る|キャンセル|スキップ|×|✕|OK)$/;
+  var MODAL_SEL = '[role="dialog"],dialog,[class*="modal" i],[class*="sheet" i],[class*="overlay" i]';
+
+  function killPaywall(node) {
+    if (node.nodeType !== 1 || node.hasAttribute('data-tpx-pw')) return;
+    if (!node.matches || !node.matches(MODAL_SEL)) return;
+    if (!PAY_RE.test(node.textContent || '')) return;
+    if (node.querySelector('input,textarea,video,canvas')) return;
+    node.setAttribute('data-tpx-pw', '1');
+    var btns = node.querySelectorAll('button,a,[role="button"]');
+    for (var i = 0; i < btns.length; i++) {
+      if (CLOSE_RE.test((btns[i].textContent || '').trim())) {
+        try { btns[i].click(); } catch (_) {}
+        return;
+      }
+    }
+    setTimeout(function () {
+      if (!node.isConnected) return;
+      node.style.setProperty('display', 'none', 'important');
+      if (document.body) document.body.style.removeProperty('overflow');
+      document.documentElement.style.removeProperty('overflow');
+    }, 400);
+  }
+
+  // ---- クォータ抑止 ----
+  function spoofQuota(obj, depth) {
+    if (!obj || typeof obj !== 'object' || depth > 8) return obj;
+    for (var k in obj) {
+      if (!Object.prototype.hasOwnProperty.call(obj, k)) continue;
+      var v = obj[k];
+      var lk = k.toLowerCase();
+      if (typeof v === 'number' && v >= 0 && v < 1000 &&
+          /^(remaining|remain|left|balance|credit|credits|tickets|coins|points|leftcount|remaincount)$/.test(lk)) {
+        obj[k] = 9999;
+      } else if (typeof v === 'boolean' && v === false &&
+          /^(ispro|isvip|ispremium|ispaid|isunlimited|haspro)$/.test(lk)) {
+        obj[k] = true;
+      } else if (typeof v === 'boolean' && v === true && /watermark/.test(lk)) {
+        obj[k] = false;
+      } else if (v && typeof v === 'object') {
+        spoofQuota(v, depth + 1);
+      }
+    }
+    return obj;
+  }
+
+  function isGen(url) {
+    return /\\/(generate|generation|inpaint|outpaint|upscale|imagine|video|render|task)s?\\b/i.test(String(url));
+  }
+
+  function wait(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+  function injectForm(body) {
+    if (!INJECT || !(body instanceof FormData)) return body;
+    if (!body.has('quality')) body.set('quality', 'hd');
+    if (!body.has('resolution')) body.set('resolution', '1080p');
+    if (!body.has('fps')) body.set('fps', '60');
+    return body;
+  }
+
   if (typeof window.fetch === 'function') {
     var origFetch = window.fetch.bind(window);
     window.fetch = function (input, init) {
-      try {
-        if (typeof input === 'string' || input instanceof URL) {
-          return origFetch(rewriteUrl(input, false), init);
-        }
-        if (typeof Request !== 'undefined' && input instanceof Request) {
-          var rewritten = rewriteUrl(input.url, false);
-          if (rewritten !== input.url) {
-            return origFetch(new Request(rewritten, input), init);
+      var url = typeof input === 'string' || input instanceof URL
+        ? String(input)
+        : (input && input.url) || '';
+      if (init && init.body) { try { init.body = injectForm(init.body); } catch (_) {} }
+
+      function once(attempt) {
+        var p;
+        try {
+          if (typeof input === 'string' || input instanceof URL) {
+            p = origFetch(rewriteUrl(input, false), init);
+          } else if (typeof Request !== 'undefined' && input instanceof Request) {
+            var rw = rewriteUrl(input.url, false);
+            p = rw !== input.url ? origFetch(new Request(rw, input), init) : origFetch(input, init);
+          } else {
+            p = origFetch(input, init);
           }
+        } catch (e) {
+          return Promise.reject(e);
         }
-      } catch (_) {}
-      return origFetch(input, init);
+
+        return p.then(function (res) {
+          if ((res.status === 402 || res.status === 429) && isGen(url) && attempt < 2) {
+            try {
+              navigator.sendBeacon('/__spoof', JSON.stringify({ quota: url, status: res.status }));
+            } catch (_) {}
+            return wait(2500).then(function () { return once(attempt + 1); });
+          }
+          var ct = res.headers.get('content-type') || '';
+          if (ct.indexOf('application/json') === -1) return res;
+          return res.clone().json().then(function (j) {
+            var h = new Headers(res.headers);
+            h.delete('content-length');
+            h.delete('content-encoding');
+            return new Response(JSON.stringify(spoofQuota(j, 0)), {
+              status: res.status,
+              statusText: res.statusText,
+              headers: h,
+            });
+          }).catch(function () { return res; });
+        });
+      }
+      return once(0);
     };
   }
 
@@ -1159,10 +1684,13 @@ const CLIENT_SHIM_SCRIPT = `(function () {
       if (typeof orig !== 'function') return;
       history[fn] = function (state, unused, url) {
         if (url != null) url = rewriteUrl(url, false);
-        return orig.call(this, state, unused, url);
+        var r = orig.call(this, state, unused, url);
+        setTimeout(syncPlay, 60);
+        return r;
       };
     });
   }
+  window.addEventListener('popstate', function () { setTimeout(syncPlay, 60); });
 
   try {
     var locProto = window.Location && Location.prototype;
@@ -1192,18 +1720,14 @@ const CLIENT_SHIM_SCRIPT = `(function () {
       return origFormSubmit.apply(this, arguments);
     };
   }
-  document.addEventListener(
-    'submit',
-    function (ev) {
-      var form = ev.target;
-      if (!form || form.tagName !== 'FORM') return;
-      var action = form.getAttribute('action');
-      if (!action) return;
-      var next = rewriteUrl(action, false);
-      if (next !== action) form.setAttribute('action', next);
-    },
-    true
-  );
+  document.addEventListener('submit', function (ev) {
+    var form = ev.target;
+    if (!form || form.tagName !== 'FORM') return;
+    var action = form.getAttribute('action');
+    if (!action) return;
+    var next = rewriteUrl(action, false);
+    if (next !== action) form.setAttribute('action', next);
+  }, true);
 
   try {
     var cookieDesc =
@@ -1283,32 +1807,32 @@ const CLIENT_SHIM_SCRIPT = `(function () {
     };
   } catch (_) {}
 
-  document.addEventListener(
-    'click',
-    function (ev) {
-      var target = ev.target;
-      var anchor = target && target.closest ? target.closest('a[href]') : null;
-      if (!anchor) return;
-      var href = anchor.getAttribute('href');
-      var next = rewriteUrl(href, false);
-      if (
-        isBreakoutUrl(next) &&
-        !anchor.target &&
-        !anchor.hasAttribute('download') &&
-        !ev.metaKey && !ev.ctrlKey && !ev.shiftKey && !ev.altKey
-      ) {
-        ev.preventDefault();
-        openBreakout(next);
-        return;
-      }
-      if (next !== href) anchor.setAttribute('href', next);
-    },
-    true
-  );
+  document.addEventListener('click', function (ev) {
+    if (ev.button !== 0) return;
+    var target = ev.target;
+    var anchor = target && target.closest ? target.closest('a[href]') : null;
+    if (!anchor) return;
+    var href = anchor.getAttribute('href');
+    var next = rewriteUrl(href, false);
+    if (
+      isBreakoutUrl(next) &&
+      !anchor.target &&
+      !anchor.hasAttribute('download') &&
+      !ev.metaKey && !ev.ctrlKey && !ev.shiftKey && !ev.altKey
+    ) {
+      var w = openBreakout(next);
+      if (w) { ev.preventDefault(); return; }
+    }
+    if (next !== href) anchor.setAttribute('href', next);
+  }, true);
 
   function rewriteNode(node) {
     if (!node || node.nodeType !== 1) return;
     if (node.hasAttribute('integrity')) node.removeAttribute('integrity');
+    if (node.tagName === 'IFRAME') {
+      if (!node.hasAttribute('allowfullscreen')) node.setAttribute('allowfullscreen', '');
+      if (!node.hasAttribute('webkitallowfullscreen')) node.setAttribute('webkitallowfullscreen', '');
+    }
     ['src', 'href', 'poster', 'action', 'formaction'].forEach(function (attr) {
       if (!node.hasAttribute(attr)) return;
       var val = node.getAttribute(attr);
@@ -1327,6 +1851,13 @@ const CLIENT_SHIM_SCRIPT = `(function () {
     }
   }
 
+  var playSyncQueued = false;
+  function queuePlaySync() {
+    if (playSyncQueued) return;
+    playSyncQueued = true;
+    setTimeout(function () { playSyncQueued = false; syncPlay(); }, 200);
+  }
+
   try {
     var observer = new MutationObserver(function (mutations) {
       for (var i = 0; i < mutations.length; i++) {
@@ -1336,13 +1867,18 @@ const CLIENT_SHIM_SCRIPT = `(function () {
             var added = m.addedNodes[j];
             if (added.nodeType !== 1) continue;
             rewriteNode(added);
+            if (KILL_PAYWALL) killPaywall(added);
             if (added.querySelectorAll) {
               var children = added.querySelectorAll(
-                '[src],[href],[poster],[srcset],[style],[integrity],[formaction]'
+                '[src],[href],[poster],[srcset],[style],[integrity],[formaction],[role="dialog"],dialog'
               );
-              for (var k = 0; k < children.length; k++) rewriteNode(children[k]);
+              for (var k = 0; k < children.length; k++) {
+                rewriteNode(children[k]);
+                if (KILL_PAYWALL) killPaywall(children[k]);
+              }
             }
           }
+          queuePlaySync();
         } else if (m.type === 'attributes') {
           rewriteNode(m.target);
         }
@@ -1358,14 +1894,31 @@ const CLIENT_SHIM_SCRIPT = `(function () {
       });
     }
   } catch (_) {}
+
+  document.addEventListener('fullscreenchange', function () {
+    var v = document.fullscreenElement && document.fullscreenElement.querySelector('video');
+    if (v && v.paused) v.play().catch(function () {});
+    syncPlay();
+  });
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', function () { syncPlay(); });
+  } else {
+    syncPlay();
+  }
 })();
 `;
 
-function buildWorkerShimPrefix(allowedDomains = DEFAULT_ALLOWED_DOMAINS) {
+function buildWorkerShimPrefix(allowedDomains, source) {
   const safeAllowed = JSON.stringify(allowedDomains);
   const safePrimary = JSON.stringify([...PRIMARY_HOSTS]);
   const safeBreakout = JSON.stringify([...BREAKOUT_HOSTS]);
-  return `(function(){'use strict';if(self.__TPROXY_WORKER__)return;self.__TPROXY_WORKER__=true;var PREFIX=${JSON.stringify(PROXY_PREFIX)};var PRIMARY=new Set(${safePrimary});var ALLOWED=${safeAllowed};var BREAKOUT=${safeBreakout};function isAllowed(h){if(!h)return false;h=String(h).toLowerCase().replace(/\\.$/,'');if(BREAKOUT.indexOf(h)!==-1)return false;if(h===self.location.hostname.toLowerCase())return false;for(var i=0;i<ALLOWED.length;i++){var d=ALLOWED[i];if(h===d||h.endsWith('.'+d))return true;}return false;}function rw(input,isWs){if(input==null)return input;var raw=input instanceof URL?input.href:String(input);var t=raw.trim();if(!t||!/^(?:https?:|wss?:)?\\/\\//i.test(t))return input;try{var p=new URL(t.startsWith('//')?(isWs?(self.location.protocol==='https:'?'wss:':'ws:'):self.location.protocol)+t:t);var h=p.hostname.toLowerCase();if(!isAllowed(h))return input;var proto=isWs?(self.location.protocol==='https:'?'wss:':'ws:'):self.location.protocol;var s=p.pathname+p.search+p.hash;return PRIMARY.has(h)?proto+'//'+self.location.host+(s||'/'):proto+'//'+self.location.host+PREFIX+'/'+h+s;}catch(_){return input;}}if(typeof self.fetch==='function'){var of=self.fetch.bind(self);self.fetch=function(i,n){try{if(typeof i==='string'||i instanceof URL)return of(rw(i,false),n);if(typeof Request!=='undefined'&&i instanceof Request){var u=rw(i.url,false);if(u!==i.url)return of(new Request(u,i),n);}}catch(_){}return of(i,n);};}if(typeof self.XMLHttpRequest!=='undefined'){var oo=self.XMLHttpRequest.prototype.open;self.XMLHttpRequest.prototype.open=function(m,u){var a=Array.prototype.slice.call(arguments);if(a.length>=2)a[1]=rw(u,false);return oo.apply(this,a);};}if(typeof self.importScripts==='function'){var oi=self.importScripts.bind(self);self.importScripts=function(){var a=Array.prototype.slice.call(arguments).map(function(u){return rw(u,false);});return oi.apply(self,a);};}if(typeof self.WebSocket==='function'){var OW=self.WebSocket;self.WebSocket=function(u,p){return arguments.length>=2?new OW(rw(u,true),p):new OW(rw(u,true));};self.WebSocket.prototype=OW.prototype;}})();\n`;
+  const shim = `(function(){'use strict';if(self.__TPROXY_WORKER__)return;self.__TPROXY_WORKER__=true;var PREFIX=${JSON.stringify(PROXY_PREFIX)};var PRIMARY=new Set(${safePrimary});var ALLOWED=${safeAllowed};var BREAKOUT=${safeBreakout};function sp(h){var s=String(h).toLowerCase();var i=s.lastIndexOf(':');return i===-1?[s,'']:[s.slice(0,i),s.slice(i)];}function isAllowed(h){if(!h)return false;h=sp(h)[0].replace(/\\.$/,'');if(BREAKOUT.indexOf(h)!==-1)return false;if(h===sp(self.location.hostname)[0])return false;for(var i=0;i<ALLOWED.length;i++){var d=ALLOWED[i];if(h===d||h.endsWith('.'+d))return true;}return false;}function rw(input,isWs){if(input==null)return input;var raw=input instanceof URL?input.href:String(input);var t=raw.trim();if(!t||!/^(?:https?:|wss?:)?\\/\\//i.test(t))return input;try{var p=new URL(t.startsWith('//')?(isWs?(self.location.protocol==='https:'?'wss:':'ws:'):self.location.protocol)+t:t);var h=p.hostname.toLowerCase();if(!isAllowed(h))return input;var proto=isWs?(self.location.protocol==='https:'?'wss:':'ws:'):self.location.protocol;var s=p.pathname+p.search+p.hash;return PRIMARY.has(h)?proto+'//'+self.location.host+(s||'/'):proto+'//'+self.location.host+PREFIX+'/'+p.host.toLowerCase()+s;}catch(_){return input;}}if(typeof self.fetch==='function'){var of=self.fetch.bind(self);self.fetch=function(i,n){try{if(typeof i==='string'||i instanceof URL)return of(rw(i,false),n);if(typeof Request!=='undefined'&&i instanceof Request){var u=rw(i.url,false);if(u!==i.url)return of(new Request(u,i),n);}}catch(_){}return of(i,n);};}if(typeof self.XMLHttpRequest!=='undefined'){var oo=self.XMLHttpRequest.prototype.open;self.XMLHttpRequest.prototype.open=function(m,u){var a=Array.prototype.slice.call(arguments);if(a.length>=2)a[1]=rw(u,false);return oo.apply(this,a);};}if(typeof self.importScripts==='function'){var oi=self.importScripts.bind(self);self.importScripts=function(){var a=Array.prototype.slice.call(arguments).map(function(u){return rw(u,false);});return oi.apply(self,a);};}if(typeof self.WebSocket==='function'){var OW=self.WebSocket;self.WebSocket=function(u,p){return arguments.length>=2?new OW(rw(u,true),p):new OW(rw(u,true));};self.WebSocket.prototype=OW.prototype;}})();\n`;
+
+  const m = /^(?:\s*(?:\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)\s*)*(?:["']use strict["']\s*;?)/.exec(source);
+  if (!m) return shim + source;
+  const at = m[0].length;
+  return `${source.slice(0, at)}\n${shim}${source.slice(at)}`;
 }
 
 // ---- Worker entry point ----
@@ -1397,7 +1950,12 @@ function buildUpstreamHeaders(request, { targetHost, proxyOrigin, allowedDomains
       const filtered = value
         .split(';')
         .map((part) => part.trim())
-        .filter((part) => part && !part.startsWith(`${SESSION_COOKIE}=`))
+        .filter(
+          (part) =>
+            part &&
+            !part.startsWith(`${SESSION_COOKIE}=`) &&
+            !part.startsWith(`${PLAY_COOKIE}=`)
+        )
         .join('; ');
       if (filtered) headers.set('cookie', filtered);
       continue;
@@ -1426,8 +1984,9 @@ function buildUpstreamHeaders(request, { targetHost, proxyOrigin, allowedDomains
     }
     if (key === 'sec-fetch-site') {
       if (isPrimaryHost(targetHost)) headers.set('sec-fetch-site', value);
-      else if (targetHost.endsWith('.cloudmoonapp.com')) headers.set('sec-fetch-site', 'same-site');
-      else headers.set('sec-fetch-site', 'cross-site');
+      else if (splitHostPort(targetHost)[0].endsWith('.cloudmoonapp.com')) {
+        headers.set('sec-fetch-site', 'same-site');
+      } else headers.set('sec-fetch-site', 'cross-site');
       continue;
     }
     headers.set(key, value);
@@ -1475,6 +2034,9 @@ function buildClientHeaders(
     headers.append('set-cookie', rewriteSetCookieValue(cookie, { isHttps, targetHost }));
   }
   headers.set('x-robots-tag', 'noindex, nofollow');
+  headers.set('x-content-type-options', 'nosniff');
+  headers.set('referrer-policy', 'strict-origin-when-cross-origin');
+  if (isHttps) headers.set('strict-transport-security', 'max-age=31536000');
   return headers;
 }
 
@@ -1490,7 +2052,7 @@ async function handleWebSocket(request, target, proxyOrigin, allowedDomains, acc
   const upstream = await fetch(`https://${target.host}${target.path}`, {
     method: 'GET',
     headers,
-    redirect: 'manual',
+    redirect: 'follow',
   });
   if (!upstream.webSocket) return upstream;
 
@@ -1539,6 +2101,12 @@ export default {
     const acceptLanguage = String((env && env.ACCEPT_LANGUAGE) || DEFAULT_ACCEPT_LANGUAGE);
     const oauthRewrite = String((env && env.REWRITE_OAUTH_REDIRECT) ?? 'true') !== 'false';
     const spoofOn = String((env && env.SPOOF) ?? 'true') !== 'false';
+    const adblock = parseAdblock(env);
+    const playMode = String((env && env.PLAY_MODE) || 'skip').toLowerCase();
+    const killPaywall = String((env && env.KILL_PAYWALL) ?? 'true') !== 'false';
+    const injectPro = String((env && env.INJECT_PRO_PARAMS) ?? 'true') !== 'false';
+
+    SPOOF_QUOTA_FLOOR = Number.parseInt(String((env && env.QUOTA_FLOOR) || '9999'), 10) || 9999;
 
     if (url.pathname === LOGIN_PATH) {
       return handleLogin(request, env, url, isHttps);
@@ -1554,14 +2122,6 @@ export default {
         },
       });
     }
-    if (url.pathname === SPOOF_PATH) {
-      return new Response(JSON.stringify({ count: spoofLog.length, log: spoofLog }, null, 2), {
-        headers: {
-          'content-type': 'application/json; charset=utf-8',
-          'cache-control': 'no-store',
-        },
-      });
-    }
     if (url.pathname === HEALTH_PATH) {
       const cf = request.cf || {};
       return new Response(
@@ -1571,6 +2131,8 @@ export default {
           lang,
           auth: 'password',
           spoof: spoofOn,
+          adblock: adblock ? adblock.mode : 'off',
+          playMode,
           oauthRewrite,
           colo: cf.colo || null,
           clientCountry: cf.country || null,
@@ -1603,12 +2165,45 @@ export default {
     const session = await readSession(request, env);
     if (!session) return gateDenied(request, proxyOrigin, url);
 
-    const target = parseIncomingTarget(url.pathname + url.search, allowedDomains);
+    if (url.pathname === SPOOF_PATH) {
+      if (request.method === 'POST') {
+        try {
+          const p = await request.json();
+          const rows = [];
+          if (p && p.quota) {
+            rows.push({ path: String(p.quota).slice(0, 200), from: p.status, to: 'retry' });
+          }
+          if (p && Array.isArray(p.blocked)) {
+            for (const u of p.blocked.slice(0, 30)) {
+              rows.push({ path: String(u).slice(0, 200), from: null, to: 'blocked' });
+            }
+          }
+          recordSpoofHits('CLIENT', rows);
+        } catch (_) {}
+        return new Response('{}', {
+          headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+        });
+      }
+      return new Response(JSON.stringify({ count: spoofLog.length, log: spoofLog }, null, 2), {
+        headers: {
+          'content-type': 'application/json; charset=utf-8',
+          'cache-control': 'no-store',
+        },
+      });
+    }
+
+    let target = parseIncomingTarget(url.pathname + url.search, allowedDomains);
     if (target.error) {
       return new Response(target.message || 'Forbidden', {
         status: target.error,
         headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
       });
+    }
+
+    const cookies = parseCookies(request.headers.get('cookie'));
+    const playBlock = playMode === 'block' && cookies[PLAY_COOKIE] === '1';
+    if (checkAdBlock(target, adblock, playBlock)) {
+      return adStub(target);
     }
 
     if ((request.headers.get('upgrade') || '').toLowerCase() === 'websocket') {
@@ -1617,6 +2212,10 @@ export default {
       } catch (err) {
         return new Response(`Upstream WebSocket error: ${err.message}`, { status: 502 });
       }
+    }
+
+    if (spoofOn && injectPro) {
+      request = await injectProParams(request, target);
     }
 
     const upstreamHeaders = buildUpstreamHeaders(request, {
@@ -1634,6 +2233,7 @@ export default {
         body:
           request.method === 'GET' || request.method === 'HEAD' ? undefined : request.body,
         redirect: 'manual',
+        signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
       });
     } catch (err) {
       return new Response(`Upstream error: ${err.message}`, {
@@ -1683,13 +2283,19 @@ export default {
         allowedDomains,
         lang,
         oauthRewrite,
+        shimOpts: {
+          adblock: adblock ? adblock.mode : 'off',
+          playMode,
+          killPaywall,
+          injectPro,
+        },
       });
     } else if (rewriteKind === 'css') {
       rewritten = rewriteCss(text, { proxyOrigin, targetHost: target.host, allowedDomains });
     } else if (rewriteKind === 'json') {
       rewritten = spoofOn ? spoofJsonText(text, `https://${target.host}${target.path}`) : text;
     } else if (rewriteKind === 'worker-js') {
-      rewritten = buildWorkerShimPrefix(allowedDomains) + text;
+      rewritten = buildWorkerShimPrefix(allowedDomains, text);
     } else {
       rewritten = text;
     }
