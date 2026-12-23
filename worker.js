@@ -3,11 +3,12 @@
 // Access gate: 共通パスワード (PASSWORD, 既定 Hayabo1123)。
 // 成功すると HMAC 署名付きトークンが HttpOnly セッション Cookie に入る。KV 不要。
 //
-// Spoof: 上流の JSON 応答から plan / isPro / fps / 期限 / 残数 系を見つけて
-// Pro 相当に書き換える。当たったパスは /__spoof にリングバッファで残る。
+// Spoof: 上流の JSON 応答 / HTML 埋め込み JSON から plan・isPro・fps・期限・残数を
+// 見つけて Pro 相当に書き換える。当たったパスは /__spoof にリングバッファで残る。
 //
-// Ad farm: ADBLOCK="farm" は計測だけ落とし広告本体は通す（視聴報酬を維持）。
-// PLAY_MODE="skip" は Play 画面で広告を即スキップ、"block" は遮断。
+// Ad farm: ADBLOCK="farm" は計測だけ落とし広告本体は通す。広告枠は画面内に置いたまま
+// opacity:0 で不可視化する（インプレッション維持）。
+// PLAY_MODE="skip" は Play 画面の広告を即シーク、"block" は遮断。
 //
 // Google OAuth: redirect_uri は登録値と照合されるので書き換えない。
 // accounts.google.com は BREAKOUT で実ホストのまま流す。
@@ -317,6 +318,9 @@ const INTEGRITY_ATTR_RE =
 const HTML_LANG_RE = /(<html\b[^>]*\slang\s*=\s*["'])[^"']*(["'])/i;
 const BASE_HREF_RE = /(<base\b[^>]*\bhref\s*=\s*["'])([^"']*)(["'])/i;
 const IFRAME_TAG_RE = /<iframe\b[^>]*>/gi;
+const INLINE_JSON_RE =
+  /(<script\b[^>]*\btype\s*=\s*["']application\/json["'][^>]*>)([\s\S]*?)(<\/script>)/gi;
+const GLOBAL_STATE_RE = /(window\.__[A-Za-z_]+__\s*=\s*)(\{[\s\S]*?\})(\s*;)/g;
 
 function rewriteHtml(
   html,
@@ -326,6 +330,7 @@ function rewriteHtml(
     allowedDomains = DEFAULT_ALLOWED_DOMAINS,
     lang = '',
     oauthRewrite = true,
+    spoofOn = true,
     shimOpts = {},
   }
 ) {
@@ -399,6 +404,17 @@ function rewriteHtml(
   }
 
   out = rewriteOauthParams(out, proxyOrigin, allowedDomains, oauthRewrite);
+
+  if (spoofOn) {
+    out = out.replace(
+      INLINE_JSON_RE,
+      (m, open, body, close) => `${open}${spoofJsonText(body, `HTML ${targetHost}`)}${close}`
+    );
+    out = out.replace(
+      GLOBAL_STATE_RE,
+      (m, pre, body, post) => `${pre}${spoofJsonText(body, `HTML ${targetHost}`)}${post}`
+    );
+  }
 
   const shimTags = buildShimTags(allowedDomains, lang, oauthRewrite, shimOpts);
   const headMatch = /<head\b[^>]*>/i.exec(out);
@@ -1330,7 +1346,7 @@ const CLIENT_SHIM_SCRIPT = `(function () {
     (document.head || document.documentElement).appendChild(s);
   }
 
-  // ---- 広告の退避 ----
+  // ---- 広告の不可視化（画面内に残してインプレッションを維持） ----
   var AD_SEL = 'ins.adsbygoogle,[id*="adslot"],[id*="ad-slot"],[id*="google_ads"],' +
     '[id*="div-gpt-ad"],[class*="adslot"],[class*="ad-slot"],[class*="ad-banner"],' +
     '[class*="ad-container"],[data-ad-client],[data-ad-slot],' +
@@ -1342,12 +1358,14 @@ const CLIENT_SHIM_SCRIPT = `(function () {
 
   if (AD_MODE !== 'off') {
     addStyle('__tproxy_ad',
-      AD_SEL + '{' + (FARM
-        ? 'position:fixed!important;left:0!important;bottom:0!important;' +
-          'width:320px!important;height:100px!important;opacity:0!important;' +
-          'pointer-events:none!important;z-index:2147483000!important;' +
-          'margin:0!important;transform:none!important;overflow:hidden!important'
-        : 'display:none!important') + '}');
+      AD_SEL + '{position:fixed!important;left:0!important;bottom:0!important;' +
+      'opacity:0!important;pointer-events:none!important;z-index:2147483000!important;' +
+      'margin:0!important;transform:none!important;max-width:100vw!important;' +
+      'min-height:50px!important}' +
+      '[class*="ad-label"],[class*="adLabel"],[class*="ad-badge"],[class*="adBadge"],' +
+      '[class*="sponsored" i]{display:none!important}' +
+      'a[href*="/plan"],a[href*="/pricing"],[class*="upgrade-banner" i],' +
+      '[class*="plan-banner" i]{display:none!important}');
     addStyle('__tproxy_wm',
       '[class*="watermark" i],[id*="watermark" i],[class*="logo-overlay" i]{display:none!important}');
     if (FARM) {
@@ -1356,10 +1374,10 @@ const CLIENT_SHIM_SCRIPT = `(function () {
     }
   }
 
-  // ---- Play 画面: 広告スキップ / 全画面 ----
+  // ---- Play 画面: 広告の即スキップ / 全画面 ----
   var playTimer = null;
   var playStart = 0;
-  var seeking = new WeakSet();
+  var lastSeek = new WeakMap();
   var lastGood = new WeakMap();
 
   try {
@@ -1386,16 +1404,32 @@ const CLIENT_SHIM_SCRIPT = `(function () {
 
   function adVideo(mv) {
     var root = adRoot();
-    if (root) {
-      var v = root.querySelector('video');
-      if (v) return v;
-    }
-    var vs = document.querySelectorAll('video');
-    for (var i = 0; i < vs.length; i++) {
-      if (vs[i] === mv) continue;
-      if (vs[i].duration && vs[i].duration < 120) return vs[i];
+    if (!root) return null;
+    var v = root.querySelector('video');
+    if (v) return v;
+    if (mv && root.contains(mv)) return mv;
+    if (document.documentElement.classList.contains('__tpx-play')) {
+      var vs = document.querySelectorAll('video');
+      for (var i = 0; i < vs.length; i++) {
+        if (vs[i] === mv) continue;
+        if (vs[i].duration && vs[i].duration < 120) return vs[i];
+      }
     }
     return null;
+  }
+
+  function seekOut(av) {
+    var now = Date.now();
+    if (lastSeek.get(av) && now - lastSeek.get(av) < 700) return;
+    lastSeek.set(av, now);
+    try { av.muted = true; } catch (_) {}
+    try { av.playbackRate = 16; } catch (_) {}
+    try { av.currentTime = av.duration; } catch (_) {}
+    setTimeout(function () {
+      if (!av.isConnected || av.ended) return;
+      try { av.currentTime = av.duration; } catch (_) {}
+      if (av.play) av.play().catch(function () {});
+    }, 800);
   }
 
   function clickSkip() {
@@ -1418,11 +1452,8 @@ const CLIENT_SHIM_SCRIPT = `(function () {
     if (!mv) return;
     var av = adVideo(mv);
 
-    if (av && av !== mv) {
-      if (!seeking.has(av) && av.readyState >= 2 && av.duration > 0 && av.currentTime > 0.3) {
-        seeking.add(av);
-        try { av.currentTime = Math.max(0, av.duration - 0.05); } catch (_) {}
-      }
+    if (av) {
+      if (av.duration > 0 && av.currentTime < av.duration - 0.5) seekOut(av);
       clickSkip();
       mv.dataset.tpxResume = '1';
       return;
@@ -1432,7 +1463,7 @@ const CLIENT_SHIM_SCRIPT = `(function () {
       var root = adRoot();
       if (root) {
         if (!playStart) playStart = Date.now();
-        if (Date.now() - playStart > 1800 && !adVideo(mv)) {
+        if (Date.now() - playStart > 600 && !adVideo(mv)) {
           root.style.setProperty('display', 'none', 'important');
           if (mv.paused) mv.play().catch(function () {});
         }
@@ -1487,11 +1518,12 @@ const CLIENT_SHIM_SCRIPT = `(function () {
 
   function syncPlay() {
     var on = isPlayRoute();
+    document.documentElement.classList.toggle('__tpx-play', on);
     if (on) {
       if (PLAY_MODE === 'block' && document.cookie.indexOf('${PLAY_COOKIE}=1') === -1) {
         document.cookie = '${PLAY_COOKIE}=1; Path=/; SameSite=Lax';
       }
-      if (!playTimer) playTimer = setInterval(tickPlay, 350);
+      if (!playTimer) playTimer = setInterval(tickPlay, 120);
       ensureFullBtn();
     } else if (playTimer) {
       clearInterval(playTimer);
@@ -1503,20 +1535,25 @@ const CLIENT_SHIM_SCRIPT = `(function () {
     }
   }
 
-  // ---- ペイウォール ----
+  // ---- ペイウォール / 待機画面 ----
   var PAY_RE = /プロプラン|Proプラン|プレミアム|アップグレード|プランを変更|残り\\s*\\d|上限に達|クレジットが不足|チケットが不足/;
+  var QUEUE_RE = /待機中|順番待ち|混雑|しばらくお待ち|キュー|待ち時間|混み合って/;
   var CLOSE_RE = /^(閉じる|あとで|あとで見る|キャンセル|スキップ|×|✕|OK)$/;
+  var RETRY_RE = /^(再試行|リトライ|もう一度|更新|やり直す)$/;
   var MODAL_SEL = '[role="dialog"],dialog,[class*="modal" i],[class*="sheet" i],[class*="overlay" i]';
 
   function killPaywall(node) {
     if (node.nodeType !== 1 || node.hasAttribute('data-tpx-pw')) return;
     if (!node.matches || !node.matches(MODAL_SEL)) return;
-    if (!PAY_RE.test(node.textContent || '')) return;
+    var text = node.textContent || '';
+    var isQueue = QUEUE_RE.test(text);
+    if (!PAY_RE.test(text) && !isQueue) return;
     if (node.querySelector('input,textarea,video,canvas')) return;
     node.setAttribute('data-tpx-pw', '1');
     var btns = node.querySelectorAll('button,a,[role="button"]');
     for (var i = 0; i < btns.length; i++) {
-      if (CLOSE_RE.test((btns[i].textContent || '').trim())) {
+      var label = (btns[i].textContent || '').trim();
+      if (RETRY_RE.test(label) || CLOSE_RE.test(label)) {
         try { btns[i].click(); } catch (_) {}
         return;
       }
@@ -1526,10 +1563,10 @@ const CLIENT_SHIM_SCRIPT = `(function () {
       node.style.setProperty('display', 'none', 'important');
       if (document.body) document.body.style.removeProperty('overflow');
       document.documentElement.style.removeProperty('overflow');
-    }, 400);
+    }, isQueue ? 900 : 400);
   }
 
-  // ---- クォータ抑止 ----
+  // ---- 状態の書き換え ----
   function spoofQuota(obj, depth) {
     if (!obj || typeof obj !== 'object' || depth > 8) return obj;
     for (var k in obj) {
@@ -1544,12 +1581,38 @@ const CLIENT_SHIM_SCRIPT = `(function () {
         obj[k] = true;
       } else if (typeof v === 'boolean' && v === true && /watermark/.test(lk)) {
         obj[k] = false;
+      } else if (typeof v === 'string' && v &&
+          /^(plan|plantype|planname|plan_name|tier|membertype|membershiptype|usertype|subtype|level|planlevel)$/.test(lk) &&
+          /^(free|basic|normal|standard|trial|guest)$/i.test(v)) {
+        obj[k] = /^[A-Z]/.test(v) ? 'Pro' : 'pro';
+      } else if (typeof v === 'number' && v >= 0 &&
+          /^(expireat|expiresat|expire_at|expires_at|endtime|vipendtime)$/.test(lk)) {
+        obj[k] = Date.now() + 31536000000;
       } else if (v && typeof v === 'object') {
         spoofQuota(v, depth + 1);
       }
     }
     return obj;
   }
+
+  try {
+    ['localStorage', 'sessionStorage'].forEach(function (name) {
+      var store = window[name];
+      if (!store) return;
+      function fix(k, v) {
+        if (typeof v !== 'string' || !/plan|tier|ispro|isvip|vip|watermark|quota|credit/i.test(k)) return v;
+        var j = null;
+        try { j = JSON.parse(v); } catch (_) {}
+        if (j && typeof j === 'object') return JSON.stringify(spoofQuota(j, 0));
+        if (/^(free|basic|normal|standard|trial)$/i.test(v)) return /^[A-Z]/.test(v) ? 'Pro' : 'pro';
+        return v;
+      }
+      var setItem = store.setItem.bind(store);
+      var getItem = store.getItem.bind(store);
+      store.setItem = function (k, v) { return setItem(k, fix(k, v)); };
+      store.getItem = function (k) { return fix(k, getItem(k)); };
+    });
+  } catch (_) {}
 
   function isGen(url) {
     return /\\/(generate|generation|inpaint|outpaint|upscale|imagine|video|render|task)s?\\b/i.test(String(url));
@@ -1589,11 +1652,12 @@ const CLIENT_SHIM_SCRIPT = `(function () {
         }
 
         return p.then(function (res) {
-          if ((res.status === 402 || res.status === 429) && isGen(url) && attempt < 2) {
+          if ((res.status === 402 || res.status === 429 || res.status === 503 || res.status === 409) &&
+              isGen(url) && attempt < 3) {
             try {
               navigator.sendBeacon('/__spoof', JSON.stringify({ quota: url, status: res.status }));
             } catch (_) {}
-            return wait(2500).then(function () { return once(attempt + 1); });
+            return wait(1200).then(function () { return once(attempt + 1); });
           }
           var ct = res.headers.get('content-type') || '';
           if (ct.indexOf('application/json') === -1) return res;
@@ -2075,234 +2139,4 @@ async function handleWebSocket(request, target, proxyOrigin, allowedDomains, acc
     try { upstreamWs.close(code, reason); } catch (_) {}
   };
   server.addEventListener('close', closeBoth);
-  upstreamWs.addEventListener('close', closeBoth);
-  server.addEventListener('error', closeBoth);
-  upstreamWs.addEventListener('error', closeBoth);
-  return new Response(null, { status: 101, webSocket: client });
-}
-
-export default {
-  async fetch(request, env) {
-    const url = new URL(request.url);
-    const proxyOrigin = url.origin;
-    const isHttps = url.protocol === 'https:';
-
-    setPrimaryHostFromHome((env && (env.HOME || env.GFN_HOME)) || '');
-
-    const extraDomains = String((env && env.EXTRA_ALLOWED_DOMAINS) || '')
-      .split(',')
-      .map((s) => s.trim().toLowerCase().replace(/^\.+|\.+$/g, ''))
-      .filter(Boolean);
-    const allowedDomains = [
-      ...new Set([...DEFAULT_ALLOWED_DOMAINS, ...extraDomains, PRIMARY_HOST]),
-    ];
-
-    const lang = langFromAcceptLanguage((env && env.ACCEPT_LANGUAGE) || DEFAULT_ACCEPT_LANGUAGE);
-    const acceptLanguage = String((env && env.ACCEPT_LANGUAGE) || DEFAULT_ACCEPT_LANGUAGE);
-    const oauthRewrite = String((env && env.REWRITE_OAUTH_REDIRECT) ?? 'true') !== 'false';
-    const spoofOn = String((env && env.SPOOF) ?? 'true') !== 'false';
-    const adblock = parseAdblock(env);
-    const playMode = String((env && env.PLAY_MODE) || 'skip').toLowerCase();
-    const killPaywall = String((env && env.KILL_PAYWALL) ?? 'true') !== 'false';
-    const injectPro = String((env && env.INJECT_PRO_PARAMS) ?? 'true') !== 'false';
-
-    SPOOF_QUOTA_FLOOR = Number.parseInt(String((env && env.QUOTA_FLOOR) || '9999'), 10) || 9999;
-
-    if (url.pathname === LOGIN_PATH) {
-      return handleLogin(request, env, url, isHttps);
-    }
-    if (url.pathname === LOGOUT_PATH) {
-      const next = safeNext(url.searchParams.get('next') || LOGIN_PATH);
-      return new Response(null, {
-        status: 303,
-        headers: {
-          location: next,
-          'cache-control': 'no-store',
-          'set-cookie': clearSessionCookie(isHttps),
-        },
-      });
-    }
-    if (url.pathname === HEALTH_PATH) {
-      const cf = request.cf || {};
-      return new Response(
-        JSON.stringify({
-          status: 'ok',
-          host: PRIMARY_HOST,
-          lang,
-          auth: 'password',
-          spoof: spoofOn,
-          adblock: adblock ? adblock.mode : 'off',
-          playMode,
-          oauthRewrite,
-          colo: cf.colo || null,
-          clientCountry: cf.country || null,
-        }),
-        {
-          headers: {
-            'content-type': 'application/json; charset=utf-8',
-            'cache-control': 'no-store',
-          },
-        }
-      );
-    }
-    if (url.pathname === '/robots.txt') {
-      return new Response('User-agent: *\nDisallow: /\n', {
-        headers: {
-          'content-type': 'text/plain; charset=utf-8',
-          'cache-control': 'public, max-age=86400',
-        },
-      });
-    }
-    if (url.pathname === CLIENT_SHIM_PATH) {
-      return new Response(CLIENT_SHIM_SCRIPT, {
-        headers: {
-          'content-type': 'application/javascript; charset=utf-8',
-          'cache-control': 'public, max-age=300',
-        },
-      });
-    }
-
-    const session = await readSession(request, env);
-    if (!session) return gateDenied(request, proxyOrigin, url);
-
-    if (url.pathname === SPOOF_PATH) {
-      if (request.method === 'POST') {
-        try {
-          const p = await request.json();
-          const rows = [];
-          if (p && p.quota) {
-            rows.push({ path: String(p.quota).slice(0, 200), from: p.status, to: 'retry' });
-          }
-          if (p && Array.isArray(p.blocked)) {
-            for (const u of p.blocked.slice(0, 30)) {
-              rows.push({ path: String(u).slice(0, 200), from: null, to: 'blocked' });
-            }
-          }
-          recordSpoofHits('CLIENT', rows);
-        } catch (_) {}
-        return new Response('{}', {
-          headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
-        });
-      }
-      return new Response(JSON.stringify({ count: spoofLog.length, log: spoofLog }, null, 2), {
-        headers: {
-          'content-type': 'application/json; charset=utf-8',
-          'cache-control': 'no-store',
-        },
-      });
-    }
-
-    let target = parseIncomingTarget(url.pathname + url.search, allowedDomains);
-    if (target.error) {
-      return new Response(target.message || 'Forbidden', {
-        status: target.error,
-        headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
-      });
-    }
-
-    const cookies = parseCookies(request.headers.get('cookie'));
-    const playBlock = playMode === 'block' && cookies[PLAY_COOKIE] === '1';
-    if (checkAdBlock(target, adblock, playBlock)) {
-      return adStub(target);
-    }
-
-    if ((request.headers.get('upgrade') || '').toLowerCase() === 'websocket') {
-      try {
-        return await handleWebSocket(request, target, proxyOrigin, allowedDomains, acceptLanguage);
-      } catch (err) {
-        return new Response(`Upstream WebSocket error: ${err.message}`, { status: 502 });
-      }
-    }
-
-    if (spoofOn && injectPro) {
-      request = await injectProParams(request, target);
-    }
-
-    const upstreamHeaders = buildUpstreamHeaders(request, {
-      targetHost: target.host,
-      proxyOrigin,
-      allowedDomains,
-      acceptLanguage,
-    });
-
-    let upstream;
-    try {
-      upstream = await fetch(`https://${target.host}${target.path}`, {
-        method: request.method,
-        headers: upstreamHeaders,
-        body:
-          request.method === 'GET' || request.method === 'HEAD' ? undefined : request.body,
-        redirect: 'manual',
-        signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
-      });
-    } catch (err) {
-      return new Response(`Upstream error: ${err.message}`, {
-        status: 502,
-        headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
-      });
-    }
-
-    const status = upstream.status;
-    const noBodyStatus =
-      request.method === 'HEAD' ||
-      status === 204 ||
-      status === 304 ||
-      status === 206 ||
-      (status >= 100 && status < 200);
-    const rewriteKind = noBodyStatus
-      ? null
-      : detectRewriteKind(upstream.headers.get('content-type'), target.path, target.isWorker);
-    const contentLength = Number.parseInt(upstream.headers.get('content-length') || '', 10);
-    const willRewriteBody =
-      Boolean(rewriteKind) &&
-      (!Number.isFinite(contentLength) || contentLength <= MAX_REWRITE_BYTES);
-
-    const clientHeaders = buildClientHeaders(upstream, {
-      proxyOrigin,
-      targetHost: target.host,
-      isHttps,
-      willRewriteBody,
-      allowedDomains,
-      oauthRewrite,
-    });
-
-    if (!willRewriteBody) {
-      return new Response(request.method === 'HEAD' ? null : upstream.body, {
-        status,
-        statusText: upstream.statusText,
-        headers: clientHeaders,
-      });
-    }
-
-    const text = await upstream.text();
-    let rewritten;
-    if (rewriteKind === 'html') {
-      rewritten = rewriteHtml(text, {
-        proxyOrigin,
-        targetHost: target.host,
-        allowedDomains,
-        lang,
-        oauthRewrite,
-        shimOpts: {
-          adblock: adblock ? adblock.mode : 'off',
-          playMode,
-          killPaywall,
-          injectPro,
-        },
-      });
-    } else if (rewriteKind === 'css') {
-      rewritten = rewriteCss(text, { proxyOrigin, targetHost: target.host, allowedDomains });
-    } else if (rewriteKind === 'json') {
-      rewritten = spoofOn ? spoofJsonText(text, `https://${target.host}${target.path}`) : text;
-    } else if (rewriteKind === 'worker-js') {
-      rewritten = buildWorkerShimPrefix(allowedDomains, text);
-    } else {
-      rewritten = text;
-    }
-    return new Response(rewritten, {
-      status,
-      statusText: upstream.statusText,
-      headers: clientHeaders,
-    });
-  },
-};
+ 
