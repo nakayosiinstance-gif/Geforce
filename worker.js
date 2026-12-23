@@ -1,8 +1,8 @@
 // GeForce NOW reverse proxy — single-file Cloudflare Worker.
 //
-// Access gate: requests need a key issued via /__keys (admin only). Keys live in
-// KV and expire after SESSION_TTL_SECONDS (default 1 day). A valid key is stored
-// in an HttpOnly session cookie. Without a KEYS binding the gate is disabled.
+// Access gate: 共通パスワード (PASSWORD, 既定 Hayabo1123) でログインする。
+// 成功すると HMAC 署名付きの期限付きトークンが HttpOnly セッション Cookie に入る。
+// 検証はステートレスなので KV も管理用エンドポイントも持たない。
 //
 // NVIDIA login: redirect_uri / post_logout_redirect_uri values are rewritten to
 // this origin, the login host is proxied under /__proxy/, and location/form
@@ -16,7 +16,6 @@ const CLIENT_SHIM_PATH = '/__tproxy_client.js';
 const HEALTH_PATH = '/__health';
 const LOGIN_PATH = '/__login';
 const LOGOUT_PATH = '/__logout';
-const KEYS_PATH = '/__keys';
 const WORKER_QUERY_PARAM = '__tproxy_worker';
 const SESSION_COOKIE = '__tproxy_session';
 const DEFAULT_PRIMARY_HOST = 'play.geforcenow.com';
@@ -28,6 +27,7 @@ const DEFAULT_ALLOWED_DOMAINS = [
   'hcaptcha.com',
 ];
 
+const DEFAULT_PASSWORD = 'Hayabo1123';
 const DEFAULT_ACCEPT_LANGUAGE = 'ja-JP,ja;q=0.9,en-US;q=0.7,en;q=0.5';
 const DEFAULT_SESSION_TTL = 86400;
 const DEFAULT_LOGIN_MAX_ATTEMPTS = 10;
@@ -389,7 +389,7 @@ function rewriteCss(
   return out;
 }
 
-// ---- Access gate ----
+// ---- Access gate (共通パスワード + 署名付きセッション) ----
 function parseCookies(header) {
   const out = Object.create(null);
   if (!header) return out;
@@ -414,7 +414,7 @@ function escapeHtml(value) {
 
 function safeNext(value) {
   const raw = String(value || '');
-  if (!raw.startsWith('/') || raw.startsWith('//')) return '/';
+  if (!raw.startsWith('/') || raw.startsWith('//') || raw.startsWith('/\\')) return '/';
   return raw;
 }
 
@@ -430,9 +430,59 @@ function timingSafeEqualStr(a, b) {
   return diff === 0;
 }
 
-function sessionCookie(key, ttlSeconds, isHttps) {
+function getPassword(env) {
+  const raw = env && env.PASSWORD;
+  const value = raw == null ? '' : String(raw);
+  return value || DEFAULT_PASSWORD;
+}
+
+function sessionTtl(env) {
+  const raw = Number.parseInt(
+    String((env && env.SESSION_TTL_SECONDS) || DEFAULT_SESSION_TTL),
+    10
+  );
+  const ttl = Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_SESSION_TTL;
+  return Math.min(Math.max(ttl, 60), 604800);
+}
+
+function b64url(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+async function sessionKey(password) {
+  const enc = new TextEncoder();
+  const digest = await crypto.subtle.digest('SHA-256', enc.encode(`tproxy:${password}`));
+  return crypto.subtle.importKey('raw', digest, { name: 'HMAC', hash: 'SHA-256' }, false, [
+    'sign',
+  ]);
+}
+
+async function signSession(password, expiresAt) {
+  const key = await sessionKey(password);
+  const sig = await crypto.subtle.sign(
+    'HMAC',
+    key,
+    new TextEncoder().encode(String(expiresAt))
+  );
+  return `${expiresAt}.${b64url(sig)}`;
+}
+
+async function verifySession(password, token) {
+  const dot = token.indexOf('.');
+  if (dot === -1) return null;
+  const expiresAt = Number.parseInt(token.slice(0, dot), 10);
+  if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return null;
+  const expected = await signSession(password, expiresAt);
+  if (!timingSafeEqualStr(expected, token)) return null;
+  return { expiresAt };
+}
+
+function sessionCookie(token, ttlSeconds, isHttps) {
   const parts = [
-    `${SESSION_COOKIE}=${key}`,
+    `${SESSION_COOKIE}=${token}`,
     'Path=/',
     'HttpOnly',
     'SameSite=Lax',
@@ -449,21 +499,30 @@ function clearSessionCookie(isHttps) {
 }
 
 async function readSession(request, env) {
-  if (!env || !env.KEYS) return null;
   const cookies = parseCookies(request.headers.get('cookie'));
-  const key = cookies[SESSION_COOKIE];
-  if (!key || !key.startsWith('gfn_')) return null;
+  const token = cookies[SESSION_COOKIE];
+  if (!token) return null;
+  return verifySession(getPassword(env), token);
+}
 
-  let record;
-  try {
-    const raw = await env.KEYS.get(`key:${key}`);
-    if (!raw) return null;
-    record = JSON.parse(raw);
-  } catch {
-    return null;
+// 試行制限はアイソレート内メモリで保持する（ベストエフォート）。
+const attempts = new Map();
+
+function bumpAttempt(ip, limit, windowSeconds) {
+  const now = Date.now();
+  const entry = attempts.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    if (attempts.size > 2000) {
+      for (const [key, value] of attempts) {
+        if (value.resetAt <= now) attempts.delete(key);
+      }
+    }
+    attempts.set(ip, { count: 1, resetAt: now + windowSeconds * 1000 });
+    return { blocked: false };
   }
-  if (!record || !record.expiresAt || record.expiresAt <= Date.now()) return null;
-  return { key, record };
+  if (entry.count >= limit) return { blocked: true };
+  entry.count += 1;
+  return { blocked: false };
 }
 
 function wantsHtml(request) {
@@ -487,47 +546,13 @@ function gateDenied(request, proxyOrigin, url) {
   });
 }
 
-async function bumpAttempt(env, ip, limit, windowSeconds) {
-  if (!env || !env.KEYS) return { blocked: false };
-  const name = `try:${ip}`;
-  let count = 0;
-  try {
-    count = Number.parseInt((await env.KEYS.get(name)) || '0', 10) || 0;
-  } catch {
-    return { blocked: false };
-  }
-  if (count >= limit) return { blocked: true, count };
-  await env.KEYS.put(name, String(count + 1), { expirationTtl: windowSeconds });
-  return { blocked: false, count: count + 1 };
-}
-
-async function clearAttempts(env, ip) {
-  if (!env || !env.KEYS) return;
-  try {
-    await env.KEYS.delete(`try:${ip}`);
-  } catch {}
-}
-
-function renderLogin({ error = '', next = '/', configured = true }) {
-  const note = configured
-    ? 'キーは発行から1日で失効します。'
-    : 'KEYS バインディングが未設定のため、ゲートは無効です。';
-  const form = configured
-    ? `<form method="post" action="${LOGIN_PATH}">
-        <input type="hidden" name="next" value="${escapeHtml(safeNext(next))}">
-        <label for="key">キー</label>
-        <input id="key" name="key" type="text" autocomplete="off" spellcheck="false"
-               placeholder="gfn_..." autofocus required>
-        <button type="submit">入室</button>
-      </form>`
-    : '';
-
+function renderLogin({ error = '', next = '/' }) {
   return `<!doctype html>
 <html lang="ja">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>アクセスキー</title>
+<title>ログイン</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -541,12 +566,12 @@ function renderLogin({ error = '', next = '/', configured = true }) {
   h1 { margin: 0 0 18px; font-size: 18px; font-weight: 650; }
   label { display: block; margin-bottom: 6px; font-size: 12px; color: #9aa4b0;
           text-transform: uppercase; letter-spacing: .08em; }
-  input[type=text] {
+  input[type=password] {
     width: 100%; padding: 11px 12px; margin-bottom: 14px;
     background: #0b0d10; color: inherit; border: 1px solid #2b333c; border-radius: 9px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px;
+    font-size: 14px;
   }
-  input[type=text]:focus { outline: 2px solid #3b6fd4; outline-offset: 1px; }
+  input[type=password]:focus { outline: 2px solid #3b6fd4; outline-offset: 1px; }
   button {
     width: 100%; padding: 11px; border: 0; border-radius: 9px;
     background: #2f6ae0; color: #fff; font-weight: 600; font-size: 14px; cursor: pointer;
@@ -557,10 +582,16 @@ function renderLogin({ error = '', next = '/', configured = true }) {
 </style>
 </head>
 <body><main>
-  <h1>アクセスキー</h1>
-  ${form}
+  <h1>ログイン</h1>
+  <form method="post" action="${LOGIN_PATH}">
+    <input type="hidden" name="next" value="${escapeHtml(safeNext(next))}">
+    <label for="password">パスワード</label>
+    <input id="password" name="password" type="password"
+           autocomplete="current-password" autofocus required>
+    <button type="submit">入室</button>
+  </form>
   ${error ? `<p class="err">${escapeHtml(error)}</p>` : ''}
-  <p class="note">${escapeHtml(note)}</p>
+  <p class="note">ログイン状態は一定時間で失効します。</p>
 </main></body>
 </html>`;
 }
@@ -576,11 +607,9 @@ function loginResponse(html, status = 200) {
 }
 
 async function handleLogin(request, env, url, isHttps) {
-  const configured = Boolean(env && env.KEYS);
-
   if (request.method === 'GET') {
     const next = safeNext(url.searchParams.get('next') || '/');
-    return loginResponse(renderLogin({ next, configured }));
+    return loginResponse(renderLogin({ next }));
   }
 
   if (request.method !== 'POST') {
@@ -590,8 +619,6 @@ async function handleLogin(request, env, url, isHttps) {
     });
   }
 
-  if (!configured) return loginResponse(renderLogin({ configured: false }), 503);
-
   let form;
   try {
     form = await request.formData();
@@ -600,7 +627,7 @@ async function handleLogin(request, env, url, isHttps) {
   }
 
   const next = safeNext(form.get('next') || '/');
-  const key = String(form.get('key') || '').trim();
+  const input = String(form.get('password') || '');
   const ip = (request.headers.get('cf-connecting-ip') || 'unknown').trim();
 
   const limit =
@@ -610,8 +637,7 @@ async function handleLogin(request, env, url, isHttps) {
     Number.parseInt(String(env.LOGIN_WINDOW_SECONDS || DEFAULT_LOGIN_WINDOW), 10) ||
     DEFAULT_LOGIN_WINDOW;
 
-  const attempt = await bumpAttempt(env, ip, limit, windowSeconds);
-  if (attempt.blocked) {
+  if (bumpAttempt(ip, limit, windowSeconds).blocked) {
     return loginResponse(
       renderLogin({
         error: `試行回数が上限に達しました。${windowSeconds}秒ほど待ってください。`,
@@ -621,115 +647,20 @@ async function handleLogin(request, env, url, isHttps) {
     );
   }
 
-  if (!key.startsWith('gfn_')) {
-    return loginResponse(renderLogin({ error: 'キーの形式が違います。', next }), 401);
+  const password = getPassword(env);
+  if (!timingSafeEqualStr(input, password)) {
+    return loginResponse(renderLogin({ error: 'パスワードが違います。', next }), 401);
   }
 
-  let record;
-  try {
-    const raw = await env.KEYS.get(`key:${key}`);
-    if (raw) record = JSON.parse(raw);
-  } catch {}
-  if (!record || !record.expiresAt || record.expiresAt <= Date.now()) {
-    return loginResponse(renderLogin({ error: 'キーが無効か、失効しています。', next }), 401);
-  }
-
-  await clearAttempts(env, ip);
-
-  const ttl = Math.max(0, Math.floor((record.expiresAt - Date.now()) / 1000));
+  const ttl = sessionTtl(env);
+  const token = await signSession(password, Date.now() + ttl * 1000);
   return new Response(null, {
     status: 303,
     headers: {
       location: next,
       'cache-control': 'no-store',
-      'set-cookie': sessionCookie(key, ttl, isHttps),
+      'set-cookie': sessionCookie(token, ttl, isHttps),
     },
-  });
-}
-
-function adminAuthorized(request, env, url) {
-  const secret = String((env && env.ADMIN_SECRET) || '');
-  if (!secret) return false;
-  const header = request.headers.get('authorization') || '';
-  const bearer = header.toLowerCase().startsWith('bearer ') ? header.slice(7).trim() : '';
-  const candidate = bearer || url.searchParams.get('admin') || '';
-  return timingSafeEqualStr(candidate, secret);
-}
-
-async function handleKeys(request, env, url) {
-  if (!env || !env.KEYS || !env.ADMIN_SECRET) {
-    return new Response(JSON.stringify({ error: 'gate not configured' }), {
-      status: 503,
-      headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
-    });
-  }
-  if (!adminAuthorized(request, env, url)) {
-    return new Response(JSON.stringify({ error: 'unauthorized' }), {
-      status: 401,
-      headers: {
-        'content-type': 'application/json; charset=utf-8',
-        'cache-control': 'no-store',
-        'www-authenticate': 'Bearer',
-      },
-    });
-  }
-
-  const json = (payload, status = 200) =>
-    new Response(JSON.stringify(payload, null, 2), {
-      status,
-      headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
-    });
-
-  if (request.method === 'GET') {
-    const listed = await env.KEYS.list({ prefix: 'key:', limit: 1000 });
-    const now = Date.now();
-    const keys = listed.keys
-      .map((entry) => {
-        const expiresAt = entry.metadata && entry.metadata.expiresAt;
-        return {
-          key: entry.name.slice(4),
-          expiresAt: expiresAt ? new Date(expiresAt).toISOString() : null,
-          remainingSeconds: expiresAt ? Math.max(0, Math.floor((expiresAt - now) / 1000)) : null,
-        };
-      })
-      .filter((entry) => entry.remainingSeconds === null || entry.remainingSeconds > 0);
-    return json({ count: keys.length, keys });
-  }
-
-  if (request.method === 'DELETE') {
-    const key = String(url.searchParams.get('key') || '').trim();
-    if (!key.startsWith('gfn_')) return json({ error: 'key required' }, 400);
-    await env.KEYS.delete(`key:${key}`);
-    return json({ revoked: key });
-  }
-
-  if (request.method === 'POST') {
-    const countRaw = Number.parseInt(String(url.searchParams.get('count') || '1'), 10) || 1;
-    const count = Math.min(Math.max(countRaw, 1), 50);
-    const ttlRaw =
-      Number.parseInt(
-        String(url.searchParams.get('ttl') || env.SESSION_TTL_SECONDS || DEFAULT_SESSION_TTL),
-        10
-      ) || DEFAULT_SESSION_TTL;
-    const ttl = Math.min(Math.max(ttlRaw, 60), 604800);
-    const note = String(url.searchParams.get('note') || '').slice(0, 120);
-
-    const issued = [];
-    for (let i = 0; i < count; i++) {
-      const key = `gfn_${crypto.randomUUID().replace(/-/g, '')}`;
-      const expiresAt = Date.now() + ttl * 1000;
-      await env.KEYS.put(`key:${key}`, JSON.stringify({ createdAt: Date.now(), expiresAt, note }), {
-        expirationTtl: ttl,
-        metadata: { expiresAt, note },
-      });
-      issued.push({ key, expiresAt: new Date(expiresAt).toISOString(), ttl });
-    }
-    return json({ issued: issued.length, ttl, keys: issued }, 201);
-  }
-
-  return new Response('Method Not Allowed', {
-    status: 405,
-    headers: { allow: 'GET, POST, DELETE' },
   });
 }
 
@@ -1367,7 +1298,11 @@ function buildClientHeaders(
     headers.set(key, value);
   }
   const setCookies =
-    typeof upstream.headers.getSetCookie === 'function' ? upstream.headers.getSetCookie() : [];
+    typeof upstream.headers.getSetCookie === 'function'
+      ? upstream.headers.getSetCookie()
+      : typeof upstream.headers.getAll === 'function'
+        ? upstream.headers.getAll('set-cookie')
+        : [];
   for (const cookie of setCookies) {
     headers.append('set-cookie', rewriteSetCookieValue(cookie, { isHttps, targetHost }));
   }
@@ -1403,9 +1338,11 @@ async function handleWebSocket(request, target, proxyOrigin, allowedDomains, acc
   upstreamWs.addEventListener('message', (event) => {
     try { server.send(event.data); } catch (_) {}
   });
-  const closeBoth = () => {
-    try { server.close(); } catch (_) {}
-    try { upstreamWs.close(); } catch (_) {}
+  const closeBoth = (event) => {
+    const code = event && event.code ? event.code : 1000;
+    const reason = (event && event.reason) || '';
+    try { server.close(code, reason); } catch (_) {}
+    try { upstreamWs.close(code, reason); } catch (_) {}
   };
   server.addEventListener('close', closeBoth);
   upstreamWs.addEventListener('close', closeBoth);
@@ -1449,9 +1386,6 @@ export default {
         },
       });
     }
-    if (url.pathname === KEYS_PATH) {
-      return handleKeys(request, env, url);
-    }
     if (url.pathname === HEALTH_PATH) {
       const cf = request.cf || {};
       return new Response(
@@ -1459,7 +1393,7 @@ export default {
           status: 'ok',
           host: PRIMARY_HOST,
           lang,
-          gate: Boolean(env && env.KEYS),
+          auth: 'password',
           oauthRewrite,
           colo: cf.colo || null,
           clientCountry: cf.country || null,
@@ -1490,10 +1424,8 @@ export default {
     }
 
     // Gate
-    if (env && env.KEYS) {
-      const session = await readSession(request, env);
-      if (!session) return gateDenied(request, proxyOrigin, url);
-    }
+    const session = await readSession(request, env);
+    if (!session) return gateDenied(request, proxyOrigin, url);
 
     const target = parseIncomingTarget(url.pathname + url.search, allowedDomains);
     if (target.error) {
