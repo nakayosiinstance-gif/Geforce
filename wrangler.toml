@@ -1,11 +1,25 @@
-name = "px"
+name = "ab"
 main = "worker.js"
 compatibility_date = "2024-11-01"
 
-# 実行位置を東京に固定
+# 実行位置を東京に固定（GFNのサーバー地域判定・低遅延化）
 [placement]
+mode = "targeted"
 region = "aws:ap-northeast-1"
 
-# 必要なら中継を許可するドメインを追加できる（カンマ区切り）
-# [vars]
-# EXTRA_ALLOWED_DOMAINS = "example.com"
+[vars]
+# 一次ホスト（GFN Webアプリ）。HOME が優先
+GFN_HOME = "https://play.geforcenow.com/"
+HOME = "https://play.geforcenow.com/"
+
+ACCEPT_LANGUAGE = "ja-JP,ja;q=0.9,en-US;q=0.7,en;q=0.5"
+
+# OAuth の redirect_uri をプロキシURLへ書き換える（ログイン維持に必要）
+# 認証がループする場合のみ "false" にして切り分け
+REWRITE_OAUTH_REDIRECT = "true"
+
+# 認証・CDNで不足ホストが出たらカンマ区切りで追加
+# EXTRA_ALLOWED_DOMAINS = ""
+
+[observability]
+enabled = true
