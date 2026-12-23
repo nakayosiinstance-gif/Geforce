@@ -4,10 +4,11 @@
 // 成功すると HMAC 署名付きの期限付きトークンが HttpOnly セッション Cookie に入る。
 // 検証はステートレスなので KV も管理用エンドポイントも持たない。
 //
-// NVIDIA login: redirect_uri / post_logout_redirect_uri values are rewritten to
-// this origin, the login host is proxied under /__proxy/, and location/form
-// navigation is intercepted so the authorize page stays on the proxy. Without
-// this the IdP would bounce the browser back to the real host mid-flow.
+// NVIDIA login: NVIDIA の IdP は redirect_uri を登録値
+// (https://login.nvidia.com/callback/provider) と厳密照合し、ログイン SPA も
+// origin が login.nvidia.com であることを要求する。よってログイン系ホストは
+// BREAKOUT として一切プロキシせず、絶対 URL のまま実ホストへ流す。アプリ本体は
+// プロキシ上に残し、ログインはポップアップに隔離して、閉じたら状態を取り直す。
 //
 // Deploy: wrangler deploy, then open https://<worker>.workers.dev/
 
@@ -26,6 +27,15 @@ const DEFAULT_ALLOWED_DOMAINS = [
   'nvidiagrid.com',
   'hcaptcha.com',
 ];
+
+// ログインは実ホストで完結させる。ここに挙げたホストはプロキシせず、
+// 絶対 URL のまま素通しする。
+const BREAKOUT_HOSTS = new Set(['login.nvidia.com', 'static-login.nvidia.com']);
+// redirect_uri はこのオリジンのときだけ書き換えない。
+const OAUTH_ORIGIN_PINNED = new Set([
+  'https://login.nvidia.com',
+  'https://stg.login.nvidia.com',
+]);
 
 const DEFAULT_PASSWORD = 'Hayabo1123';
 const DEFAULT_ACCEPT_LANGUAGE = 'ja-JP,ja;q=0.9,en-US;q=0.7,en;q=0.5';
@@ -86,6 +96,10 @@ function isAllowedHost(hostname, allowedDomains = DEFAULT_ALLOWED_DOMAINS) {
 
 function isPrimaryHost(hostname) {
   return PRIMARY_HOSTS.has(normalizeHostname(hostname));
+}
+
+function isBreakoutHost(hostname) {
+  return BREAKOUT_HOSTS.has(normalizeHostname(hostname));
 }
 
 function stripInternalQueryParams(rawPath) {
@@ -177,9 +191,8 @@ function toProxyUrl(
   }
 
   const hostname = normalizeHostname(parsed.hostname);
-  if (!isAllowedHost(hostname, allowedDomains)) {
-    return rawUrl;
-  }
+  if (!isAllowedHost(hostname, allowedDomains)) return rawUrl;
+  if (isBreakoutHost(hostname)) return rawUrl;
 
   const originPrefix = relative ? '' : proxyOrigin;
   const suffix = `${parsed.pathname}${parsed.search}${parsed.hash}`;
@@ -213,6 +226,16 @@ function rewriteOauthParams(text, proxyOrigin, allowedDomains, enabled) {
       return match;
     }
     if (!/^https?:\/\//i.test(decoded)) return match;
+
+    // IdP は登録値と厳密照合するので、固定オリジンの値は触らない。
+    let origin = '';
+    try {
+      origin = new URL(decoded).origin;
+    } catch {
+      return match;
+    }
+    if (OAUTH_ORIGIN_PINNED.has(origin)) return match;
+
     const rewritten = toProxyUrl(decoded, { proxyOrigin, allowedDomains, relative: false });
     if (rewritten === decoded) return match;
     return `${sep}${key}=${encodeURIComponent(rewritten)}`;
@@ -240,6 +263,7 @@ function buildShimTags(allowedDomains, lang, oauthRewrite) {
     prefix: PROXY_PREFIX,
     primaryHosts: [...PRIMARY_HOSTS],
     allowedDomains,
+    breakoutHosts: [...BREAKOUT_HOSTS],
     workerParam: WORKER_QUERY_PARAM,
     lang,
     oauthRewrite,
@@ -299,6 +323,7 @@ function rewriteHtml(
   out = out.replace(ABS_URL_RE, (match, host) => {
     const clean = normalizeHostname(host);
     if (!isAllowedHost(clean, allowedDomains)) return match;
+    if (isBreakoutHost(clean)) return match;
     if (isPrimaryHost(clean)) return proxyOrigin;
     return `${proxyOrigin}${PROXY_PREFIX}/${clean}`;
   });
@@ -307,6 +332,7 @@ function rewriteHtml(
   out = out.replace(ESCAPED_ABS_URL_RE, (match, host) => {
     const clean = normalizeHostname(host);
     if (!isAllowedHost(clean, allowedDomains)) return match;
+    if (isBreakoutHost(clean)) return match;
     if (isPrimaryHost(clean)) return escapedOrigin;
     return `${escapedOrigin}\\/__proxy\\/${clean}`;
   });
@@ -314,6 +340,7 @@ function rewriteHtml(
   out = out.replace(PROTO_REL_ATTR_RE, (match, prefix, host, rest = '', quote) => {
     const clean = normalizeHostname(host);
     if (!isAllowedHost(clean, allowedDomains)) return match;
+    if (isBreakoutHost(clean)) return match;
     if (isPrimaryHost(clean)) {
       return `${prefix}${proxyOrigin}${rest}${quote}`;
     }
@@ -322,7 +349,7 @@ function rewriteHtml(
 
   // Root-relative references (login form actions, assets) must stay on the
   // proxied host, not jump back to the app host.
-  if (targetHost && !isPrimaryHost(targetHost)) {
+  if (targetHost && !isPrimaryHost(targetHost) && !isBreakoutHost(targetHost)) {
     out = out.replace(
       /(\b(?:src|href|action|poster|formaction)\s*=\s*["'])\/(?!\/|__proxy\/|__tproxy_)/gi,
       `$1${PROXY_PREFIX}/${targetHost}/`
@@ -364,7 +391,8 @@ function rewriteCssTarget(rawTarget, { proxyOrigin, targetHost, allowedDomains }
     rawTarget.startsWith('/') &&
     !rawTarget.startsWith(`${PROXY_PREFIX}/`) &&
     targetHost &&
-    !isPrimaryHost(targetHost)
+    !isPrimaryHost(targetHost) &&
+    !isBreakoutHost(targetHost)
   ) {
     return `${PROXY_PREFIX}/${targetHost}${rawTarget}`;
   }
@@ -591,7 +619,7 @@ function renderLogin({ error = '', next = '/' }) {
     <button type="submit">入室</button>
   </form>
   ${error ? `<p class="err">${escapeHtml(error)}</p>` : ''}
-  <p class="note">ログイン状態は一定時間で失効します。</p>
+  <p class="note">ログイン状態は一定時間で失効します。NVIDIA のログインは別ウィンドウで開きます。</p>
 </main></body>
 </html>`;
 }
@@ -756,7 +784,7 @@ function rewriteSetCookieValue(cookieStr, { isHttps, targetHost }) {
 
     if (attrName === 'path') {
       hasPath = true;
-      if (targetHost && !isPrimaryHost(targetHost)) {
+      if (targetHost && !isPrimaryHost(targetHost) && !isBreakoutHost(targetHost)) {
         attrs.push('Path=/');
       } else {
         attrs.push(`Path=${attrVal || '/'}`);
@@ -788,6 +816,9 @@ const CLIENT_SHIM_SCRIPT = `(function () {
   var ALLOWED = (cfg.allowedDomains || ${JSON.stringify(DEFAULT_ALLOWED_DOMAINS)}).map(function (d) {
     return String(d).toLowerCase();
   });
+  var BREAKOUT = (cfg.breakoutHosts || ${JSON.stringify([...BREAKOUT_HOSTS])}).map(function (d) {
+    return String(d).toLowerCase();
+  });
 
   if (cfg.lang) {
     try { document.documentElement.lang = cfg.lang; } catch (_) {}
@@ -796,12 +827,39 @@ const CLIENT_SHIM_SCRIPT = `(function () {
   function isAllowedHost(hostname) {
     if (!hostname) return false;
     var h = String(hostname).toLowerCase().replace(/\\.$/, '');
+    if (BREAKOUT.indexOf(h) !== -1) return false;
     if (h === location.hostname.toLowerCase()) return false;
     for (var i = 0; i < ALLOWED.length; i++) {
       var d = ALLOWED[i];
       if (h === d || h.endsWith('.' + d)) return true;
     }
     return false;
+  }
+
+  function isBreakoutUrl(u) {
+    try {
+      return BREAKOUT.indexOf(new URL(String(u), location.href).hostname.toLowerCase()) !== -1;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // ログインは実ホストのポップアップに隔離する。閉じたら状態を取り直す。
+  var breakoutWin = null;
+  function openBreakout(url) {
+    if (breakoutWin && !breakoutWin.closed) {
+      try { breakoutWin.focus(); } catch (_) {}
+      return breakoutWin;
+    }
+    breakoutWin = window.open(url, 'gfn_login', 'width=520,height=780');
+    if (!breakoutWin) return null;
+    var timer = setInterval(function () {
+      if (breakoutWin && !breakoutWin.closed) return;
+      clearInterval(timer);
+      breakoutWin = null;
+      setTimeout(function () { location.reload(); }, 1500);
+    }, 700);
+    return breakoutWin;
   }
 
   function rewriteUrlCore(input, isWs) {
@@ -858,6 +916,7 @@ const CLIENT_SHIM_SCRIPT = `(function () {
         var dec;
         try { dec = decodeURIComponent(val); } catch (_) { return m; }
         if (!/^https?:\\/\\//i.test(dec)) return m;
+        if (/^https?:\\/\\/(?:stg\\.)?login\\.nvidia\\.com(?:\\/|$)/i.test(dec)) return m;
         var next = rewriteUrlCore(dec, false);
         if (typeof next !== 'string' || next === dec) return m;
         return sep + key + '=' + encodeURIComponent(next);
@@ -990,7 +1049,11 @@ const CLIENT_SHIM_SCRIPT = `(function () {
   if (typeof window.open === 'function') {
     var origOpen = window.open.bind(window);
     window.open = function (url, target, features) {
-      return origOpen(url ? rewriteUrl(url, false) : url, target, features);
+      var next = url ? rewriteUrl(url, false) : url;
+      if (next && !target && isBreakoutUrl(next)) {
+        return openBreakout(next) || origOpen(next, target, features);
+      }
+      return origOpen(next, target, features);
     };
   }
 
@@ -1018,7 +1081,9 @@ const CLIENT_SHIM_SCRIPT = `(function () {
           configurable: true,
           writable: true,
           value: function (url) {
-            return orig.call(this, rewriteUrl(url, false));
+            var next = rewriteUrl(url, false);
+            if (isBreakoutUrl(next) && openBreakout(next)) return;
+            return orig.call(this, next);
           },
         });
       } catch (_) {}
@@ -1137,8 +1202,18 @@ const CLIENT_SHIM_SCRIPT = `(function () {
       var anchor = target && target.closest ? target.closest('a[href]') : null;
       if (!anchor) return;
       var href = anchor.getAttribute('href');
-      var rewritten = rewriteUrl(href, false);
-      if (rewritten !== href) anchor.setAttribute('href', rewritten);
+      var next = rewriteUrl(href, false);
+      if (
+        isBreakoutUrl(next) &&
+        !anchor.target &&
+        !anchor.hasAttribute('download') &&
+        !ev.metaKey && !ev.ctrlKey && !ev.shiftKey && !ev.altKey
+      ) {
+        ev.preventDefault();
+        openBreakout(next);
+        return;
+      }
+      if (next !== href) anchor.setAttribute('href', next);
     },
     true
   );
@@ -1202,7 +1277,8 @@ const CLIENT_SHIM_SCRIPT = `(function () {
 function buildWorkerShimPrefix(allowedDomains = DEFAULT_ALLOWED_DOMAINS) {
   const safeAllowed = JSON.stringify(allowedDomains);
   const safePrimary = JSON.stringify([...PRIMARY_HOSTS]);
-  return `(function(){'use strict';if(self.__TPROXY_WORKER__)return;self.__TPROXY_WORKER__=true;var PREFIX=${JSON.stringify(PROXY_PREFIX)};var PRIMARY=new Set(${safePrimary});var ALLOWED=${safeAllowed};function isAllowed(h){if(!h)return false;h=String(h).toLowerCase().replace(/\\.$/,'');if(h===self.location.hostname.toLowerCase())return false;for(var i=0;i<ALLOWED.length;i++){var d=ALLOWED[i];if(h===d||h.endsWith('.'+d))return true;}return false;}function rw(input,isWs){if(input==null)return input;var raw=input instanceof URL?input.href:String(input);var t=raw.trim();if(!t||!/^(?:https?:|wss?:)?\\/\\//i.test(t))return input;try{var p=new URL(t.startsWith('//')?(isWs?(self.location.protocol==='https:'?'wss:':'ws:'):self.location.protocol)+t:t);var h=p.hostname.toLowerCase();if(!isAllowed(h))return input;var proto=isWs?(self.location.protocol==='https:'?'wss:':'ws:'):self.location.protocol;var s=p.pathname+p.search+p.hash;return PRIMARY.has(h)?proto+'//'+self.location.host+(s||'/'):proto+'//'+self.location.host+PREFIX+'/'+h+s;}catch(_){return input;}}if(typeof self.fetch==='function'){var of=self.fetch.bind(self);self.fetch=function(i,n){try{if(typeof i==='string'||i instanceof URL)return of(rw(i,false),n);if(typeof Request!=='undefined'&&i instanceof Request){var u=rw(i.url,false);if(u!==i.url)return of(new Request(u,i),n);}}catch(_){}return of(i,n);};}if(typeof self.XMLHttpRequest!=='undefined'){var oo=self.XMLHttpRequest.prototype.open;self.XMLHttpRequest.prototype.open=function(m,u){var a=Array.prototype.slice.call(arguments);if(a.length>=2)a[1]=rw(u,false);return oo.apply(this,a);};}if(typeof self.importScripts==='function'){var oi=self.importScripts.bind(self);self.importScripts=function(){var a=Array.prototype.slice.call(arguments).map(function(u){return rw(u,false);});return oi.apply(self,a);};}if(typeof self.WebSocket==='function'){var OW=self.WebSocket;self.WebSocket=function(u,p){return arguments.length>=2?new OW(rw(u,true),p):new OW(rw(u,true));};self.WebSocket.prototype=OW.prototype;}})();\n`;
+  const safeBreakout = JSON.stringify([...BREAKOUT_HOSTS]);
+  return `(function(){'use strict';if(self.__TPROXY_WORKER__)return;self.__TPROXY_WORKER__=true;var PREFIX=${JSON.stringify(PROXY_PREFIX)};var PRIMARY=new Set(${safePrimary});var ALLOWED=${safeAllowed};var BREAKOUT=${safeBreakout};function isAllowed(h){if(!h)return false;h=String(h).toLowerCase().replace(/\\.$/,'');if(BREAKOUT.indexOf(h)!==-1)return false;if(h===self.location.hostname.toLowerCase())return false;for(var i=0;i<ALLOWED.length;i++){var d=ALLOWED[i];if(h===d||h.endsWith('.'+d))return true;}return false;}function rw(input,isWs){if(input==null)return input;var raw=input instanceof URL?input.href:String(input);var t=raw.trim();if(!t||!/^(?:https?:|wss?:)?\\/\\//i.test(t))return input;try{var p=new URL(t.startsWith('//')?(isWs?(self.location.protocol==='https:'?'wss:':'ws:'):self.location.protocol)+t:t);var h=p.hostname.toLowerCase();if(!isAllowed(h))return input;var proto=isWs?(self.location.protocol==='https:'?'wss:':'ws:'):self.location.protocol;var s=p.pathname+p.search+p.hash;return PRIMARY.has(h)?proto+'//'+self.location.host+(s||'/'):proto+'//'+self.location.host+PREFIX+'/'+h+s;}catch(_){return input;}}if(typeof self.fetch==='function'){var of=self.fetch.bind(self);self.fetch=function(i,n){try{if(typeof i==='string'||i instanceof URL)return of(rw(i,false),n);if(typeof Request!=='undefined'&&i instanceof Request){var u=rw(i.url,false);if(u!==i.url)return of(new Request(u,i),n);}}catch(_){}return of(i,n);};}if(typeof self.XMLHttpRequest!=='undefined'){var oo=self.XMLHttpRequest.prototype.open;self.XMLHttpRequest.prototype.open=function(m,u){var a=Array.prototype.slice.call(arguments);if(a.length>=2)a[1]=rw(u,false);return oo.apply(this,a);};}if(typeof self.importScripts==='function'){var oi=self.importScripts.bind(self);self.importScripts=function(){var a=Array.prototype.slice.call(arguments).map(function(u){return rw(u,false);});return oi.apply(self,a);};}if(typeof self.WebSocket==='function'){var OW=self.WebSocket;self.WebSocket=function(u,p){return arguments.length>=2?new OW(rw(u,true),p):new OW(rw(u,true));};self.WebSocket.prototype=OW.prototype;}})();\n`;
 }
 
 // ---- Worker entry point ----
@@ -1395,6 +1471,7 @@ export default {
           lang,
           auth: 'password',
           oauthRewrite,
+          breakoutHosts: [...BREAKOUT_HOSTS],
           colo: cf.colo || null,
           clientCountry: cf.country || null,
         }),
