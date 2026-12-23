@@ -1,38 +1,40 @@
-// GeForce NOW reverse proxy — single-file Cloudflare Worker.
+// CloudMoon reverse proxy — single-file Cloudflare Worker.
 //
-// Access gate: 共通パスワード (PASSWORD, 既定 Hayabo1123) でログインする。
-// 成功すると HMAC 署名付きの期限付きトークンが HttpOnly セッション Cookie に入る。
-// 検証はステートレスなので KV も管理用エンドポイントも持たない。
+// Access gate: 共通パスワード (PASSWORD, 既定 Hayabo1123)。
+// 成功すると HMAC 署名付きトークンが HttpOnly セッション Cookie に入る。KV 不要。
 //
-// NVIDIA login: NVIDIA の IdP は redirect_uri を登録値
-// (https://login.nvidia.com/callback/provider) と厳密照合し、ログイン SPA も
-// origin が login.nvidia.com であることを要求する。よってログイン系ホストは
-// BREAKOUT として一切プロキシせず、絶対 URL のまま実ホストへ流す。アプリ本体は
-// プロキシ上に残し、ログインはポップアップに隔離して、閉じたら状態を取り直す。
+// Spoof: 上流の JSON 応答から plan / isPro / fps / 期限系のフィールドを見つけて
+// Pro 相当に書き換える。当たったパスは /__spoof にリングバッファで残るので、
+// 実際のスキーマに合わせて SPOOF_* を調整する。
+//
+// Google OAuth: redirect_uri は登録値と照合されるので書き換えない。
+// accounts.google.com は BREAKOUT で実ホストのまま流す。
 //
 // Deploy: wrangler deploy, then open https://<worker>.workers.dev/
 
 const PROXY_PREFIX = '/__proxy';
 const CLIENT_SHIM_PATH = '/__tproxy_client.js';
 const HEALTH_PATH = '/__health';
+const SPOOF_PATH = '/__spoof';
 const LOGIN_PATH = '/__login';
 const LOGOUT_PATH = '/__logout';
 const WORKER_QUERY_PARAM = '__tproxy_worker';
 const SESSION_COOKIE = '__tproxy_session';
-const DEFAULT_PRIMARY_HOST = 'play.geforcenow.com';
+
+const DEFAULT_PRIMARY_HOST = 'web.cloudmoonapp.com';
 const DEFAULT_ALLOWED_DOMAINS = [
-  'geforcenow.com',
-  'nvidia.com',
-  'nvidiagrid.net',
-  'nvidiagrid.com',
-  'hcaptcha.com',
+  'cloudmoonapp.com',
+  'myqcloud.com',
+  'volces.com',
+  'jsdelivr.net',
+  'githack.com',
+  'fonts.googleapis.com',
+  'fonts.gstatic.com',
 ];
 
-// ログインは実ホストで完結させる。ここに挙げたホストはプロキシせず、
-// 絶対 URL のまま素通しする。
-const BREAKOUT_HOSTS = new Set(['login.nvidia.com', 'static-login.nvidia.com']);
-// redirect_uri はこのオリジンのときだけ書き換えない。
+const BREAKOUT_HOSTS = new Set(['accounts.google.com']);
 const OAUTH_ORIGIN_PINNED = new Set([
+  'https://accounts.google.com',
   'https://login.nvidia.com',
   'https://stg.login.nvidia.com',
 ]);
@@ -43,8 +45,6 @@ const DEFAULT_SESSION_TTL = 86400;
 const DEFAULT_LOGIN_MAX_ATTEMPTS = 10;
 const DEFAULT_LOGIN_WINDOW = 600;
 
-// Resolved per request from HOME / GFN_HOME. All requests in an isolate share
-// the same env, so a module-level value is safe here.
 let PRIMARY_HOST = DEFAULT_PRIMARY_HOST;
 let PRIMARY_HOSTS = new Set([DEFAULT_PRIMARY_HOST]);
 
@@ -227,7 +227,6 @@ function rewriteOauthParams(text, proxyOrigin, allowedDomains, enabled) {
     }
     if (!/^https?:\/\//i.test(decoded)) return match;
 
-    // IdP は登録値と厳密照合するので、固定オリジンの値は触らない。
     let origin = '';
     try {
       origin = new URL(decoded).origin;
@@ -272,7 +271,6 @@ function buildShimTags(allowedDomains, lang, oauthRewrite) {
   return `<script>window.__TPROXY_CONFIG__=${safeJson};</script><script src="${CLIENT_SHIM_PATH}"></script>`;
 }
 
-// Match full URLs to allowed domains in HTML text/attributes
 const ABS_URL_RE = /https?:\/\/([a-z0-9.-]+)(?=\/|["'\s<>),\\]|$)/gi;
 const ESCAPED_ABS_URL_RE = /https?:\\\/\\\/([a-z0-9.-]+)(?=\\\/|["'\s<>),]|$)/gi;
 const PROTO_REL_ATTR_RE =
@@ -303,7 +301,6 @@ function rewriteHtml(
     out = out.replace(HTML_LANG_RE, `$1${lang}$2`);
   }
 
-  // <base href> must be absolutized before anything resolves against it.
   out = out.replace(BASE_HREF_RE, (match, pre, href, post) => {
     const trimmed = String(href).trim();
     if (!trimmed || trimmed.startsWith(`${proxyOrigin}`)) return match;
@@ -347,8 +344,6 @@ function rewriteHtml(
     return `${prefix}${proxyOrigin}${PROXY_PREFIX}/${clean}${rest}${quote}`;
   });
 
-  // Root-relative references (login form actions, assets) must stay on the
-  // proxied host, not jump back to the app host.
   if (targetHost && !isPrimaryHost(targetHost) && !isBreakoutHost(targetHost)) {
     out = out.replace(
       /(\b(?:src|href|action|poster|formaction)\s*=\s*["'])\/(?!\/|__proxy\/|__tproxy_)/gi,
@@ -417,7 +412,116 @@ function rewriteCss(
   return out;
 }
 
-// ---- Access gate (共通パスワード + 署名付きセッション) ----
+// ---- Pro spoof ----
+// 上流 JSON のフィールド名で判定する。スキーマが変わったらここを直す。
+const SPOOF_STRING_MAP = {
+  plan: ['free', 'basic', 'normal', 'standard', 'trial', 'guest'],
+  plantype: ['free', 'basic', 'normal', 'standard', 'trial'],
+  planname: ['free', 'basic', 'normal', 'standard', 'trial'],
+  plan_name: ['free', 'basic', 'normal', 'standard', 'trial'],
+  planlevel: ['free', 'basic', 'normal'],
+  membertype: ['free', 'basic', 'normal'],
+  membershiptype: ['free', 'basic', 'normal'],
+  subscriptiontype: ['free', 'basic', 'normal'],
+  subtype: ['free', 'basic', 'normal'],
+  usertype: ['free', 'normal', 'guest'],
+  level: ['free', 'basic'],
+  tier: ['free', 'basic'],
+};
+const SPOOF_BOOL_KEYS = new Set([
+  'ispro', 'isvip', 'ispremium', 'ispaid', 'isunlimited',
+  'vip', 'pro', 'premium', 'unlimited', 'prostatus', 'haspro',
+]);
+const SPOOF_FPS_KEYS = new Set([
+  'fps', 'maxfps', 'max_fps', 'framerate', 'frame_rate',
+  'maxframerate', 'max_frame_rate', 'fpslimit', 'fps_limit',
+]);
+const SPOOF_EXPIRY_KEYS = new Set([
+  'expireat', 'expiresat', 'expiretime', 'expiredat', 'endtime',
+  'expire_at', 'expires_at', 'vipendtime',
+]);
+const SPOOF_YEAR_MS = 31536000000;
+
+function matchCase(source, target) {
+  if (!source) return target;
+  if (source === source.toUpperCase()) return target.toUpperCase();
+  if (source[0] === source[0].toUpperCase()) return target[0].toUpperCase() + target.slice(1);
+  return target;
+}
+
+function spoofValue(key, value) {
+  const k = key.toLowerCase();
+
+  if (SPOOF_FPS_KEYS.has(k) && typeof value === 'number' && value > 0 && value < 60) {
+    return { value: 60 };
+  }
+  if (SPOOF_BOOL_KEYS.has(k) && value === false) {
+    return { value: true };
+  }
+  if (SPOOF_EXPIRY_KEYS.has(k) && typeof value === 'string') {
+    const t = Date.parse(value);
+    if (Number.isFinite(t) && t < Date.now()) {
+      return { value: new Date(Date.now() + SPOOF_YEAR_MS).toISOString() };
+    }
+  }
+
+  const map = SPOOF_STRING_MAP[k];
+  if (map && typeof value === 'string' && map.includes(value.toLowerCase())) {
+    return { value: matchCase(value, 'pro') };
+  }
+
+  return null;
+}
+
+function spoofWalk(value, path, hits, depth) {
+  if (depth > 12 || value == null || typeof value !== 'object') return value;
+
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      value[i] = spoofWalk(value[i], `${path}[${i}]`, hits, depth + 1);
+    }
+    return value;
+  }
+
+  for (const [k, v] of Object.entries(value)) {
+    const hit = spoofValue(k, v);
+    if (hit) {
+      value[k] = hit.value;
+      if (hits.length < 40) hits.push({ path: `${path}.${k}`, from: v, to: hit.value });
+      continue;
+    }
+    if (v && typeof v === 'object') {
+      value[k] = spoofWalk(v, `${path}.${k}`, hits, depth + 1);
+    }
+  }
+  return value;
+}
+
+const spoofLog = [];
+
+function recordSpoofHits(url, hits) {
+  spoofLog.push({ at: new Date().toISOString(), url, hits });
+  if (spoofLog.length > 100) spoofLog.shift();
+}
+
+function spoofJsonText(text, label) {
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return text;
+  }
+  if (data == null || typeof data !== 'object') return text;
+
+  const hits = [];
+  const out = spoofWalk(data, '$', hits, 0);
+  if (!hits.length) return text;
+
+  recordSpoofHits(label, hits);
+  return JSON.stringify(out);
+}
+
+// ---- Access gate ----
 function parseCookies(header) {
   const out = Object.create(null);
   if (!header) return out;
@@ -533,7 +637,6 @@ async function readSession(request, env) {
   return verifySession(getPassword(env), token);
 }
 
-// 試行制限はアイソレート内メモリで保持する（ベストエフォート）。
 const attempts = new Map();
 
 function bumpAttempt(ip, limit, windowSeconds) {
@@ -619,7 +722,7 @@ function renderLogin({ error = '', next = '/' }) {
     <button type="submit">入室</button>
   </form>
   ${error ? `<p class="err">${escapeHtml(error)}</p>` : ''}
-  <p class="note">ログイン状態は一定時間で失効します。NVIDIA のログインは別ウィンドウで開きます。</p>
+  <p class="note">ログイン状態は一定時間で失効します。Google ログインは別ウィンドウで開きます。</p>
 </main></body>
 </html>`;
 }
@@ -844,14 +947,13 @@ const CLIENT_SHIM_SCRIPT = `(function () {
     }
   }
 
-  // ログインは実ホストのポップアップに隔離する。閉じたら状態を取り直す。
   var breakoutWin = null;
   function openBreakout(url) {
     if (breakoutWin && !breakoutWin.closed) {
       try { breakoutWin.focus(); } catch (_) {}
       return breakoutWin;
     }
-    breakoutWin = window.open(url, 'gfn_login', 'width=520,height=780');
+    breakoutWin = window.open(url, 'cm_login', 'width=520,height=780');
     if (!breakoutWin) return null;
     var timer = setInterval(function () {
       if (breakoutWin && !breakoutWin.closed) return;
@@ -916,6 +1018,7 @@ const CLIENT_SHIM_SCRIPT = `(function () {
         var dec;
         try { dec = decodeURIComponent(val); } catch (_) { return m; }
         if (!/^https?:\\/\\//i.test(dec)) return m;
+        if (/^https?:\\/\\/accounts\\.google\\.com(?:\\/|$)/i.test(dec)) return m;
         if (/^https?:\\/\\/(?:stg\\.)?login\\.nvidia\\.com(?:\\/|$)/i.test(dec)) return m;
         var next = rewriteUrlCore(dec, false);
         if (typeof next !== 'string' || next === dec) return m;
@@ -967,7 +1070,6 @@ const CLIENT_SHIM_SCRIPT = `(function () {
     } catch (_) {}
   }
 
-  // 1. fetch
   if (typeof window.fetch === 'function') {
     var origFetch = window.fetch.bind(window);
     window.fetch = function (input, init) {
@@ -986,7 +1088,6 @@ const CLIENT_SHIM_SCRIPT = `(function () {
     };
   }
 
-  // 2. XMLHttpRequest
   if (typeof XMLHttpRequest !== 'undefined') {
     var origXhrOpen = XMLHttpRequest.prototype.open;
     XMLHttpRequest.prototype.open = function (method, url) {
@@ -996,12 +1097,10 @@ const CLIENT_SHIM_SCRIPT = `(function () {
     };
   }
 
-  // 3. sendBeacon
   patchMethod(navigator, 'sendBeacon', function (url) {
     return rewriteUrl(url, false);
   });
 
-  // 4. WebSocket
   if (typeof window.WebSocket === 'function') {
     var OrigWebSocket = window.WebSocket;
     function PatchedWebSocket(url, protocols) {
@@ -1017,7 +1116,6 @@ const CLIENT_SHIM_SCRIPT = `(function () {
     window.WebSocket = PatchedWebSocket;
   }
 
-  // 5. EventSource
   if (typeof window.EventSource === 'function') {
     var OrigEventSource = window.EventSource;
     function PatchedEventSource(url, config) {
@@ -1027,7 +1125,6 @@ const CLIENT_SHIM_SCRIPT = `(function () {
     window.EventSource = PatchedEventSource;
   }
 
-  // 6. Worker
   if (typeof window.Worker === 'function') {
     var OrigWorker = window.Worker;
     function PatchedWorker(scriptURL, options) {
@@ -1045,7 +1142,6 @@ const CLIENT_SHIM_SCRIPT = `(function () {
     window.Worker = PatchedWorker;
   }
 
-  // 7. window.open (OAuth popups)
   if (typeof window.open === 'function') {
     var origOpen = window.open.bind(window);
     window.open = function (url, target, features) {
@@ -1057,7 +1153,6 @@ const CLIENT_SHIM_SCRIPT = `(function () {
     };
   }
 
-  // 8. history push/replace
   if (window.history) {
     ['pushState', 'replaceState'].forEach(function (fn) {
       var orig = history[fn];
@@ -1069,7 +1164,6 @@ const CLIENT_SHIM_SCRIPT = `(function () {
     });
   }
 
-  // 9. location.assign / location.replace (login redirects)
   try {
     var locProto = window.Location && Location.prototype;
     ['assign', 'replace'].forEach(function (fn) {
@@ -1090,7 +1184,6 @@ const CLIENT_SHIM_SCRIPT = `(function () {
     });
   } catch (_) {}
 
-  // 10. form navigation
   if (window.HTMLFormElement) {
     var origFormSubmit = HTMLFormElement.prototype.submit;
     HTMLFormElement.prototype.submit = function () {
@@ -1112,7 +1205,6 @@ const CLIENT_SHIM_SCRIPT = `(function () {
     true
   );
 
-  // 11. cookie setter
   try {
     var cookieDesc =
       Object.getOwnPropertyDescriptor(Document.prototype, 'cookie') ||
@@ -1137,16 +1229,14 @@ const CLIENT_SHIM_SCRIPT = `(function () {
     }
   } catch (_) {}
 
-  // 12. ServiceWorker
   try {
     if (navigator && navigator.serviceWorker && typeof navigator.serviceWorker.register === 'function') {
       navigator.serviceWorker.register = function () {
-        return Promise.reject(new Error('ServiceWorker disabled by gfn-proxy'));
+        return Promise.reject(new Error('ServiceWorker disabled by cm-proxy'));
       };
     }
   } catch (_) {}
 
-  // 13. DOM URL setters
   function patchAttrProp(Ctor, prop) {
     try {
       if (!Ctor || !Ctor.prototype) return;
@@ -1174,7 +1264,6 @@ const CLIENT_SHIM_SCRIPT = `(function () {
   patchAttrProp(window.HTMLButtonElement, 'formAction');
   patchAttrProp(window.HTMLInputElement, 'formAction');
 
-  // 14. setAttribute
   try {
     var origSetAttr = Element.prototype.setAttribute;
     Element.prototype.setAttribute = function (name, value) {
@@ -1194,7 +1283,6 @@ const CLIENT_SHIM_SCRIPT = `(function () {
     };
   } catch (_) {}
 
-  // 15. anchor clicks
   document.addEventListener(
     'click',
     function (ev) {
@@ -1218,7 +1306,6 @@ const CLIENT_SHIM_SCRIPT = `(function () {
     true
   );
 
-  // 16. MutationObserver fallback
   function rewriteNode(node) {
     if (!node || node.nodeType !== 1) return;
     if (node.hasAttribute('integrity')) node.removeAttribute('integrity');
@@ -1290,6 +1377,7 @@ function detectRewriteKind(contentType, targetPath, isWorker) {
   const pathLower = String(targetPath || '').split('?')[0].toLowerCase();
   if (ct.includes('text/html') || ct.includes('application/xhtml+xml')) return 'html';
   if (ct.includes('text/css') || pathLower.endsWith('.css')) return 'css';
+  if (ct.includes('application/json') || ct.includes('+json')) return 'json';
   if (
     isWorker &&
     (ct.includes('javascript') || ct.includes('ecmascript') ||
@@ -1315,7 +1403,12 @@ function buildUpstreamHeaders(request, { targetHost, proxyOrigin, allowedDomains
       continue;
     }
     if (key === 'origin') {
-      headers.set('origin', value === proxyOrigin ? `https://${PRIMARY_HOST}` : value);
+      headers.set(
+        'origin',
+        value === proxyOrigin
+          ? `https://${isPrimaryHost(targetHost) ? PRIMARY_HOST : targetHost}`
+          : value
+      );
       continue;
     }
     if (key === 'referer') {
@@ -1333,9 +1426,8 @@ function buildUpstreamHeaders(request, { targetHost, proxyOrigin, allowedDomains
     }
     if (key === 'sec-fetch-site') {
       if (isPrimaryHost(targetHost)) headers.set('sec-fetch-site', value);
-      else if (targetHost.endsWith('.geforcenow.com') || targetHost.endsWith('.nvidia.com')) {
-        headers.set('sec-fetch-site', 'same-site');
-      } else headers.set('sec-fetch-site', 'cross-site');
+      else if (targetHost.endsWith('.cloudmoonapp.com')) headers.set('sec-fetch-site', 'same-site');
+      else headers.set('sec-fetch-site', 'cross-site');
       continue;
     }
     headers.set(key, value);
@@ -1446,8 +1538,8 @@ export default {
     const lang = langFromAcceptLanguage((env && env.ACCEPT_LANGUAGE) || DEFAULT_ACCEPT_LANGUAGE);
     const acceptLanguage = String((env && env.ACCEPT_LANGUAGE) || DEFAULT_ACCEPT_LANGUAGE);
     const oauthRewrite = String((env && env.REWRITE_OAUTH_REDIRECT) ?? 'true') !== 'false';
+    const spoofOn = String((env && env.SPOOF) ?? 'true') !== 'false';
 
-    // Gate endpoints
     if (url.pathname === LOGIN_PATH) {
       return handleLogin(request, env, url, isHttps);
     }
@@ -1462,6 +1554,14 @@ export default {
         },
       });
     }
+    if (url.pathname === SPOOF_PATH) {
+      return new Response(JSON.stringify({ count: spoofLog.length, log: spoofLog }, null, 2), {
+        headers: {
+          'content-type': 'application/json; charset=utf-8',
+          'cache-control': 'no-store',
+        },
+      });
+    }
     if (url.pathname === HEALTH_PATH) {
       const cf = request.cf || {};
       return new Response(
@@ -1470,8 +1570,8 @@ export default {
           host: PRIMARY_HOST,
           lang,
           auth: 'password',
+          spoof: spoofOn,
           oauthRewrite,
-          breakoutHosts: [...BREAKOUT_HOSTS],
           colo: cf.colo || null,
           clientCountry: cf.country || null,
         }),
@@ -1500,7 +1600,6 @@ export default {
       });
     }
 
-    // Gate
     const session = await readSession(request, env);
     if (!session) return gateDenied(request, proxyOrigin, url);
 
@@ -1587,6 +1686,8 @@ export default {
       });
     } else if (rewriteKind === 'css') {
       rewritten = rewriteCss(text, { proxyOrigin, targetHost: target.host, allowedDomains });
+    } else if (rewriteKind === 'json') {
+      rewritten = spoofOn ? spoofJsonText(text, `https://${target.host}${target.path}`) : text;
     } else if (rewriteKind === 'worker-js') {
       rewritten = buildWorkerShimPrefix(allowedDomains) + text;
     } else {
